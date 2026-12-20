@@ -8,6 +8,8 @@ from newspaper import Article
 import tldextract
 import openai
 from gnews import GNews
+from google.oauth2 import service_account
+from google.auth.transport.requests import AuthorizedSession
 
 # ==================== LOAD CONFIG ====================
 with open('config.json', 'r') as f:
@@ -20,38 +22,50 @@ AI_NATIVE_KEY = os.getenv('AI_NATIVE_API_KEY', '')
 BAZAAR_KEY = os.getenv('BAZAAR_API_KEY', '')
 OPENROUTER_KEY = os.getenv('OPENROUTER_API_KEY', '')
 OPENAI_KEY = os.getenv('OPENAI_API_KEY', '')
+GOOGLE_INDEXING_CREDENTIALS = os.getenv('GOOGLE_INDEXING_CREDENTIALS', '')  # JSON string
 
 print(f"🔑 APIs loaded: Gemini={bool(GEMINI_KEY)}, ZenMux={bool(ZENMUX_KEY)}, "
       f"OpenRouter={bool(OPENROUTER_KEY)}, Bazaar={bool(BAZAAR_KEY)}, AI Native={bool(AI_NATIVE_KEY)}, OpenAI={bool(OPENAI_KEY)}")
 
 CLOAK_LINK = CONFIG.get('cloak_direct_link', CONFIG.get('exit_direct_link', '#'))
+SITE_URL = 'https://global-news-aggregator.pages.dev'
 
 ARTICLES = []
 
-# ==================== FEED DEFINITIONS ====================
+# ==================== FEEDS ====================
 FEEDS = [
-    {"url": "http://feeds.bbci.co.uk/news/technology/rss.xml", "source": "BBC News", "category": "Technology"},
-    {"url": "http://feeds.bbci.co.uk/news/science_and_environment/rss.xml", "source": "BBC News", "category": "Science"},
-    {"url": "http://feeds.bbci.co.uk/sport/rss.xml", "source": "BBC Sport", "category": "Sports"},
-    {"url": "http://feeds.bbci.co.uk/sport/0/football/rss.xml", "source": "BBC Sport", "category": "Sports"},
+    # Google News (Tier-1 countries)
+    {"url": "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en", "source": "Google News US", "category": "Technology"},
+    {"url": "https://news.google.com/rss/headlines/section/topic/SPORTS?hl=en-GB&gl=GB&ceid=GB:en", "source": "Google News UK", "category": "Sports"},
+    {"url": "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-CA&gl=CA&ceid=CA:en", "source": "Google News Canada", "category": "Business"},
+    {"url": "https://news.google.com/rss/headlines/section/topic/NATION?hl=en-AU&gl=AU&ceid=AU:en", "source": "Google News Australia", "category": "Politics"},
+    {"url": "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-DE&gl=DE&ceid=DE:en", "source": "Google News Germany", "category": "War"},
+    {"url": "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-IN&gl=IN&ceid=IN:en", "source": "Google News India", "category": "Financial"},
+    {"url": "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-JP&gl=JP&ceid=JP:en", "source": "Google News Japan", "category": "Technology"},
+    # BBC
+    {"url": "https://feeds.bbci.co.uk/news/technology/rss.xml", "source": "BBC News", "category": "Technology"},
+    {"url": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml", "source": "BBC News", "category": "Science"},
+    {"url": "https://feeds.bbci.co.uk/sport/rss.xml", "source": "BBC Sport", "category": "Sports"},
+    {"url": "https://feeds.bbci.co.uk/news/business/rss.xml", "source": "BBC News", "category": "Business"},
+    {"url": "https://feeds.bbci.co.uk/news/politics/rss.xml", "source": "BBC News", "category": "Politics"},
+    {"url": "https://feeds.bbci.co.uk/news/education/rss.xml", "source": "BBC News", "category": "Educational"},
+    # NYT
     {"url": "https://rss.nytimes.com/services/xml/rss/nyt/Technology.xml", "source": "The New York Times", "category": "Technology"},
     {"url": "https://rss.nytimes.com/services/xml/rss/nyt/Science.xml", "source": "The New York Times", "category": "Science"},
     {"url": "https://rss.nytimes.com/services/xml/rss/nyt/Sports.xml", "source": "The New York Times", "category": "Sports"},
+    {"url": "https://rss.nytimes.com/services/xml/rss/nyt/Business.xml", "source": "The New York Times", "category": "Business"},
+    {"url": "https://rss.nytimes.com/services/xml/rss/nyt/Economy.xml", "source": "The New York Times", "category": "Financial"},
 ]
 
 COUNTRIES = ['GL']
 COUNTRY_NAMES = {'GL': 'Global'}
 
-# ==================== SESSION WITH COOKIES & HEADERS ====================
+# ==================== SESSION ====================
 session = requests.Session()
 session.headers.update({
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.5',
-    'Accept-Encoding': 'gzip, deflate, br',
-    'DNT': '1',
-    'Connection': 'keep-alive',
-    'Upgrade-Insecure-Requests': '1',
 })
 
 # ==================== ARTICLE EXTRACTION ====================
@@ -123,61 +137,69 @@ def fetch_article_content_and_image(url):
     if not content or len(content) < 100:
         print(f"   Newspaper returned empty, trying BS4 fallback...")
         content, image, description = fetch_with_bs4_fallback(url)
-    # If still nothing, try one more time with a different UA
-    if not content or len(content) < 50:
-        session.headers.update({'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'})
-        content, image, description = fetch_with_bs4_fallback(url)
-        session.headers.update({'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})  # reset
     return content, image, description
 
-# ==================== AI CONTENT GENERATION ====================
+# ==================== AI CONTENT GENERATION (900 WORDS) ====================
 def generate_ai_content(title, content, description, url):
-    # Build a rich context
     if content and len(content) > 150:
-        context_text = content[:1500]
+        context_text = content[:2000]
     elif description and len(description) > 50:
         context_text = description
     else:
         context_text = f"Title: {title}. No detailed description available."
 
-    # Try each AI API to generate a full article (≥300 words)
     for api_call in [summarize_with_gemini, summarize_with_zenmux, summarize_with_openrouter,
                      summarize_with_bazaar, summarize_with_ai_native, summarize_with_openai]:
         result = api_call(title, context_text)
-        if result and len(result) > 200:
+        if result and len(result) > 500:  # Accept only substantial content
             return result
 
-    # Ultimate fallback: expand the description/title into a few paragraphs
-    if description and len(description) > 50:
+    # Fallback: expand using description + content
+    if content and len(content) > 200:
+        return content
+    elif description and len(description) > 50:
         return f"{title}\n\n{description}\n\nFor more in-depth coverage, visit the original source."
     else:
         return f"{title}\n\nThis article covers the latest developments on this topic. Stay tuned for updates."
 
+def call_ai_api(prompt, api_func):
+    """Generic AI API caller with retry logic"""
+    for attempt in range(2):
+        try:
+            result = api_func(prompt)
+            if result and len(result) > 500:
+                return result
+        except Exception as e:
+            print(f"   API attempt {attempt+1} failed: {e}")
+            time.sleep(2)
+    return None
+
 def summarize_with_gemini(title, context):
     if not GEMINI_KEY:
         return None
-    try:
-        prompt = f"""Write a well-structured, SEO-optimized news article of at least 300 words based on the following context.
+    prompt = f"""Write a comprehensive, original news article of at least 900 words based on the following context.
 
 **Title:** {title}
-**Context:** {context[:1000]}
+**Context:** {context[:1500]}
 
 **Requirements:**
 - Provide original analysis and additional insights beyond the context.
-- Use a neutral journalistic tone.
-- Include subheadings (use **bold** for subheadings) to break up the text.
-- Add a brief conclusion.
+- Use a neutral, professional journalistic tone.
+- Include 3-4 subheadings (use **bold** for subheadings).
+- Add a brief conclusion and outlook.
+- Minimum 900 words.
 - Do NOT include placeholders like "[...]" or "Read the full article at the source".
+- Cite specific details (dates, locations, named entities) where available.
 
 **Output Format:** 
-- Start with an engaging lead paragraph.
-- Follow with 2-3 body paragraphs.
-- End with a conclusion or outlook.
+- Lead paragraph (who, what, when, where)
+- Body paragraphs with analysis
+- Conclusion/outlook
 """
-
+    try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key={GEMINI_KEY}"
         payload = {"contents": [{"parts": [{"text": prompt}]}]}
-        resp = requests.post(url, json=payload, timeout=20)
+        resp = requests.post(url, json=payload, timeout=30)
         if resp.status_code == 200:
             return resp.json()['candidates'][0]['content']['parts'][0]['text']
     except Exception as e:
@@ -188,15 +210,11 @@ def summarize_with_zenmux(title, context):
     if not ZENMUX_KEY:
         return None
     try:
-        prompt = f"Write a 300+ word news article based on this: Title: {title}. Context: {context[:800]}. Write in journalistic style, no placeholders."
+        prompt = f"Write a 900+ word comprehensive news article based on this: Title: {title}. Context: {context[:1200]}. Journalistic style, no placeholders, with subheadings."
         url = "https://zenmux.ai/api/v1/chat/completions"
         headers = {"Authorization": f"Bearer {ZENMUX_KEY}", "Content-Type": "application/json"}
-        payload = {
-            "model": "openai/gpt-4o-mini",
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 600
-        }
-        resp = requests.post(url, json=payload, headers=headers, timeout=20)
+        payload = {"model": "openai/gpt-4o-mini", "messages": [{"role": "user", "content": prompt}], "max_tokens": 2000}
+        resp = requests.post(url, json=payload, headers=headers, timeout=30)
         if resp.status_code == 200:
             return resp.json()['choices'][0]['message']['content']
     except Exception as e:
@@ -207,15 +225,11 @@ def summarize_with_openrouter(title, context):
     if not OPENROUTER_KEY:
         return None
     try:
-        prompt = f"Write a 300+ word news article based on this: Title: {title}. Context: {context[:800]}. Journalistic style, no placeholders."
+        prompt = f"Write a 900+ word comprehensive news article based on this: Title: {title}. Context: {context[:1200]}. Journalistic style, no placeholders, with subheadings."
         url = "https://openrouter.ai/api/v1/chat/completions"
         headers = {"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}
-        payload = {
-            "model": "openai/gpt-4o-mini",
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 600
-        }
-        resp = requests.post(url, json=payload, headers=headers, timeout=20)
+        payload = {"model": "openai/gpt-4o-mini", "messages": [{"role": "user", "content": prompt}], "max_tokens": 2000}
+        resp = requests.post(url, json=payload, headers=headers, timeout=30)
         if resp.status_code == 200:
             return resp.json()['choices'][0]['message']['content']
     except Exception as e:
@@ -226,15 +240,11 @@ def summarize_with_bazaar(title, context):
     if not BAZAAR_KEY:
         return None
     try:
-        prompt = f"Write a 300+ word news article based on this: Title: {title}. Context: {context[:800]}. Journalistic style, no placeholders."
+        prompt = f"Write a 900+ word comprehensive news article based on this: Title: {title}. Context: {context[:1200]}. Journalistic style, no placeholders, with subheadings."
         url = "https://api.bazaarlink.ai/v1/chat/completions"
         headers = {"Authorization": f"Bearer {BAZAAR_KEY}", "Content-Type": "application/json"}
-        payload = {
-            "model": "gpt-4o-mini",
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 600
-        }
-        resp = requests.post(url, json=payload, headers=headers, timeout=20)
+        payload = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": prompt}], "max_tokens": 2000}
+        resp = requests.post(url, json=payload, headers=headers, timeout=30)
         if resp.status_code == 200:
             return resp.json()['choices'][0]['message']['content']
     except Exception as e:
@@ -245,15 +255,11 @@ def summarize_with_ai_native(title, context):
     if not AI_NATIVE_KEY:
         return None
     try:
-        prompt = f"Write a 300+ word news article based on this: Title: {title}. Context: {context[:800]}. Journalistic style, no placeholders."
+        prompt = f"Write a 900+ word comprehensive news article based on this: Title: {title}. Context: {context[:1200]}. Journalistic style, no placeholders, with subheadings."
         url = "https://api.ainative.studio/api/v1/chat/completions"
         headers = {"Authorization": f"Bearer {AI_NATIVE_KEY}", "Content-Type": "application/json"}
-        payload = {
-            "model": "gpt-4",
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 600
-        }
-        resp = requests.post(url, json=payload, headers=headers, timeout=20)
+        payload = {"model": "gpt-4", "messages": [{"role": "user", "content": prompt}], "max_tokens": 2000}
+        resp = requests.post(url, json=payload, headers=headers, timeout=30)
         if resp.status_code == 200:
             return resp.json()['choices'][0]['message']['content']
     except Exception as e:
@@ -265,11 +271,11 @@ def summarize_with_openai(title, context):
         return None
     try:
         openai.api_key = OPENAI_KEY
-        prompt = f"Write a 300+ word news article based on this: Title: {title}. Context: {context[:800]}. Journalistic style, no placeholders."
+        prompt = f"Write a 900+ word comprehensive news article based on this: Title: {title}. Context: {context[:1200]}. Journalistic style, no placeholders, with subheadings."
         response = openai.ChatCompletion.create(
             model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
-            max_tokens=600
+            max_tokens=2000
         )
         return response.choices[0].message.content
     except Exception as e:
@@ -277,7 +283,6 @@ def summarize_with_openai(title, context):
     return None
 
 def get_short_summary(title, content, description):
-    # This is for the card preview (short)
     if description and len(description) > 50:
         return description[:200] + "..."
     elif content and len(content) > 50:
@@ -308,7 +313,7 @@ def process_feed(feed_config):
             return
         
         count = 0
-        for entry in feed.entries[:10]:
+        for entry in feed.entries[:8]:  # Limit per feed
             link = entry.link
             title = entry.title
             published = getattr(entry, 'published', 'Just now')
@@ -321,35 +326,23 @@ def process_feed(feed_config):
             if any(a['id'] == article_id for a in ARTICLES):
                 continue
             
-            # Try to scrape full content
+            # Scrape full content
             content, image, description = fetch_article_content_and_image(link)
             
-            # If scraping failed or content is too short, use RSS summary + title as context
-            if not content or len(content) < 200:
-                print(f"   Scraped content too short, using RSS summary for AI generation...")
-                context_text = rss_summary if rss_summary else title
-                # We'll pass this to AI for full article generation
-                # We don't store this as final content yet
-                raw_content = None
-            else:
-                # We have decent scraped content; we can still let AI rewrite/expand it
-                raw_content = content
+            # Build context for AI
+            context_for_ai = content if content and len(content) > 200 else (rss_summary or title)
+            description_for_ai = description or rss_summary or ''
             
-            # Now generate AI article content (always)
-            # If we have scraped content, use it as context; else use RSS summary
-            context_for_ai = raw_content if raw_content and len(raw_content) > 200 else (rss_summary or title)
-            ai_article = generate_ai_content(title, context_for_ai, description or rss_summary, link)
+            # Generate 900+ word AI article
+            ai_article = generate_ai_content(title, context_for_ai, description_for_ai, link)
             
-            # If AI generation returned something too short, use fallback
-            if not ai_article or len(ai_article) < 100:
-                if raw_content and len(raw_content) > 100:
-                    ai_article = raw_content
+            if not ai_article or len(ai_article) < 300:
+                if content and len(content) > 200:
+                    ai_article = content
                 else:
                     ai_article = f"{title}\n\n{rss_summary}\n\nFor more details, visit the original source."
             
-            # Short summary for card preview
-            short_summary = get_short_summary(title, ai_article, description or rss_summary)
-            
+            short_summary = get_short_summary(title, ai_article, description_for_ai)
             cloaked_url = cloak_url(link)
             
             ARTICLES.append({
@@ -362,22 +355,61 @@ def process_feed(feed_config):
                 'country': 'GL',
                 'summary': short_summary,
                 'content': ai_article,
-                'description': description or rss_summary or short_summary,
+                'description': description_for_ai or short_summary,
                 'category': category,
                 'image': image or ''
             })
             count += 1
-            print(f"   ✅ Article: {title[:50]}... (Content length: {len(ai_article)} chars)")
+            print(f"   ✅ Article: {title[:50]}... (Content: {len(ai_article)} chars)")
         print(f"✅ {source} - {category} ({count} articles)")
     except Exception as e:
         print(f"❌ {source} - {category} failed: {e}")
+
+# ==================== GOOGLE INDEXING API ====================
+def submit_to_google_indexing(urls):
+    """Submit URLs to Google Indexing API using service account credentials"""
+    if not GOOGLE_INDEXING_CREDENTIALS:
+        print("⚠️ No Google Indexing credentials found. Skipping indexing.")
+        return
+    
+    try:
+        # Parse credentials from environment variable (JSON string)
+        creds_dict = json.loads(GOOGLE_INDEXING_CREDENTIALS)
+        credentials = service_account.Credentials.from_service_account_info(
+            creds_dict,
+            scopes=['https://www.googleapis.com/auth/indexing']
+        )
+        
+        authed_session = AuthorizedSession(credentials)
+        
+        endpoint = "https://indexing.googleapis.com/v3/urlNotifications:publish"
+        
+        success_count = 0
+        for url in urls[:50]:  # Limit to 50 per build (quota: 200/day)
+            try:
+                body = {
+                    "url": url,
+                    "type": "URL_UPDATED"
+                }
+                response = authed_session.post(endpoint, json=body, timeout=10)
+                if response.status_code == 200:
+                    success_count += 1
+                    print(f"   ✅ Indexed: {url[:60]}...")
+                else:
+                    print(f"   ⚠️ Failed to index {url[:60]}: {response.status_code}")
+            except Exception as e:
+                print(f"   ❌ Error indexing {url[:60]}: {e}")
+        
+        print(f"✅ Google Indexing: {success_count}/{len(urls[:50])} URLs submitted")
+    except Exception as e:
+        print(f"❌ Google Indexing API error: {e}")
 
 # ==================== SITE BUILDER ====================
 def build_site():
     env = Environment(loader=FileSystemLoader('templates'))
     os.makedirs('dist', exist_ok=True)
     
-    categories = sorted(set(a['category'] for a in ARTICLES)) if ARTICLES else ['Technology', 'Science', 'Sports']
+    categories = sorted(set(a['category'] for a in ARTICLES)) if ARTICLES else ['Technology', 'Science', 'Sports', 'Business', 'Financial', 'Politics', 'War', 'Educational']
     
     context = {
         'articles': ARTICLES,
@@ -394,57 +426,4 @@ def build_site():
         'adsterra_social': CONFIG.get('ads', {}).get('adsterra', {}).get('social_bar', ''),
         'adsterra_728': CONFIG.get('ads', {}).get('adsterra', {}).get('banner_728x90', ''),
         'adsterra_468': CONFIG.get('ads', {}).get('adsterra', {}).get('banner_468x60', ''),
-        'adsterra_320': CONFIG.get('ads', {}).get('adsterra', {}).get('banner_320x50', ''),
-        'adsterra_native': CONFIG.get('ads', {}).get('adsterra', {}).get('native_banner', ''),
-        'aads_sticky': CONFIG.get('ads', {}).get('aads', {}).get('sticky_header', '')
-    }
-
-    # Homepage
-    with open('dist/index.html', 'w') as f:
-        f.write(env.get_template('base.html').render(**context))
-
-    # Article pages
-    os.makedirs('dist/article', exist_ok=True)
-    for a in ARTICLES:
-        article_context = context.copy()
-        article_context['article'] = a
-        with open(f'dist/article/{a["id"]}.html', 'w') as f:
-            f.write(env.get_template('article.html').render(**article_context))
-
-    # About & Privacy
-    for page in ['about', 'privacy']:
-        with open(f'dist/{page}.html', 'w') as f:
-            f.write(env.get_template(f'{page}.html').render(**context))
-
-    # robots.txt – ensure sitemap is referenced
-    with open('dist/robots.txt', 'w') as f:
-        f.write("User-agent: *\nAllow: /\nSitemap: https://global-news-aggregator.pages.dev/sitemap.xml")
-
-    # Sitemap
-    sitemap = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-    base_url = 'https://global-news-aggregator.pages.dev'
-    for a in ARTICLES:
-        sitemap += f'<url><loc>{base_url}/article/{a["id"]}.html</loc><lastmod>{datetime.now().strftime("%Y-%m-%d")}</lastmod></url>\n'
-    sitemap += '</urlset>'
-    with open('dist/sitemap.xml', 'w') as f:
-        f.write(sitemap)
-
-    # Also add sitemap link to homepage head (optional)
-    # We can add a <link> in base.html, but it's already in robots.txt.
-
-    print(f"✅ Site built! {len(ARTICLES)} articles across {len(categories)} categories")
-    print(f"   Sitemap: {base_url}/sitemap.xml")
-
-    # Optional: Ping Google to recrawl sitemap
-    try:
-        ping_url = f"https://www.google.com/ping?sitemap={base_url}/sitemap.xml"
-        requests.get(ping_url, timeout=5)
-        print("   ✅ Pinged Google about new sitemap.")
-    except:
-        pass
-
-if __name__ == "__main__":
-    print("🚀 Starting Global News Pipeline with Targeted Feeds (BBC & NYT)...")
-    for feed in FEEDS:
-        process_feed(feed)
-    build_site()
+        'adsterra_320': CONFIG.get('ads', {}).get('adsterra', {})
