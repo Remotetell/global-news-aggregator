@@ -2,13 +2,13 @@ name: Global SEO Content Pipeline
 
 on:
   schedule:
-    - cron: '*/20 * * * *'
+    - cron: '*/30 * * * *'  # Every 30 minutes
   workflow_dispatch:
 
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -19,7 +19,7 @@ jobs:
           python-version: '3.10'
           cache: 'pip'
 
-      - name: Install system dependencies (for newspaper3k)
+      - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libxml2-dev libxslt1-dev python3-dev
@@ -35,6 +35,7 @@ jobs:
           BAZAAR_API_KEY: ${{ secrets.BAZAAR_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GOOGLE_INDEXING_CREDENTIALS: ${{ secrets.GOOGLE_INDEXING_CREDENTIALS }}
         run: python build.py
 
       - name: Deploy to Cloudflare Pages
