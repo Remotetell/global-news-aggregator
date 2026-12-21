@@ -27,10 +27,16 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxml2-dev libxslt1-dev libjpeg-dev zlib1g-dev
+
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          python -m nltk.downloader punkt stopwords punkt_tab
 
       - name: Run Builder
         env:
@@ -52,7 +58,7 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy dist --project-name=global-news-aggregator
 
-      - name: Submit URLs to Google Indexing API (Post-Deploy)
+      - name: Force Google Crawl & Indexing (Post-Deploy)
         if: success()
         env:
           GOOGLE_INDEXING_CREDENTIALS: ${{ secrets.GOOGLE_INDEXING_CREDENTIALS }}
