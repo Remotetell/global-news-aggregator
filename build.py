@@ -1,69 +1,50 @@
-import os
-import re
-import json
-import time
-import html
-import base64
-import hashlib
+import os, re, json, html, base64, hashlib, sys
 from datetime import datetime, timezone
 from urllib.parse import quote
-
-import requests
-import feedparser
+import requests, feedparser
 from bs4 import BeautifulSoup
 from tenacity import retry, stop_after_attempt, wait_exponential
-from newspaper import Article
 
-# Optional Google Indexing imports (guarded so missing libs don't crash)
 try:
     from google.oauth2 import service_account
     from google.auth.transport.requests import AuthorizedSession
 except ImportError:
-    service_account = None
-    AuthorizedSession = None
+    service_account = AuthorizedSession = None
 
-# ==================== CONFIG & ENV ====================
-def load_config():
-    config = {}
+def load_cfg():
+    c = {}
     if os.path.exists("config.json"):
         try:
             with open("config.json", "r", encoding="utf-8") as f:
-                config = json.load(f)
+                c = json.load(f)
         except Exception as e:
-            print(f"⚠️ Could not parse config.json: {e}")
+            print("Config error:", e)
+    c.setdefault("site_url", os.getenv("SITE_URL", "https://global-news-aggregator.pages.dev").rstrip("/"))
+    c.setdefault("site_name", "Global News Aggregator")
+    c.setdefault("cloak_direct_link", os.getenv("CLOAK_DIRECT_LINK", ""))
+    c.setdefault("max_entries_per_feed", 5)
+    c.setdefault("min_word_count", 850)
+    c.setdefault("output_dir", "dist")
+    return c
 
-    config.setdefault("site_url", os.getenv("SITE_URL", "https://global-news-aggregator.pages.dev").rstrip("/"))
-    config.setdefault("site_name", "Global News Aggregator")
-    config.setdefault("cloak_direct_link", os.getenv("CLOAK_DIRECT_LINK", ""))
-    config.setdefault("max_entries_per_feed", 5)
-    config.setdefault("min_word_count", 850)
-    config.setdefault("output_dir", "dist")
-    return config
+CFG = load_cfg()
+SITE_URL = CFG["site_url"]
+SITE_NAME = CFG["site_name"]
+CLOAK_LINK = CFG["cloak_direct_link"] or CFG.get("exit_direct_link", "")
+OUT = CFG["output_dir"]
 
-CONFIG = load_config()
-SITE_URL = CONFIG["site_url"]
-SITE_NAME = CONFIG["site_name"]
-CLOAK_LINK = CONFIG["cloak_direct_link"] or CONFIG.get("exit_direct_link", "")
-OUTPUT_DIR = CONFIG["output_dir"]
+KEYS = {
+    "gemini": os.getenv("GEMINI_API_KEY", "").strip(),
+    "zenmux": os.getenv("ZENMUX_API_KEY", "").strip(),
+    "openrouter": os.getenv("OPENROUTER_API_KEY", "").strip(),
+    "bazaar": os.getenv("BAZAAR_API_KEY", "").strip(),
+    "ainative": os.getenv("AI_NATIVE_API_KEY", "").strip(),
+    "openai": os.getenv("OPENAI_API_KEY", "").strip(),
+}
+G_CREDS = os.getenv("GOOGLE_INDEXING_CREDENTIALS", "").strip()
+print("APIs loaded:", {k: bool(v) for k, v in KEYS.items()}, "Indexing:", bool(G_CREDS))
 
-GEMINI_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
-ZENMUX_KEY = (os.getenv("ZENMUX_API_KEY") or "").strip()
-AI_NATIVE_KEY = (os.getenv("AI_NATIVE_API_KEY") or "").strip()
-BAZAAR_KEY = (os.getenv("BAZAAR_API_KEY") or "").strip()
-OPENROUTER_KEY = (os.getenv("OPENROUTER_API_KEY") or "").strip()
-OPENAI_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
-GOOGLE_INDEXING_CREDENTIALS = (os.getenv("GOOGLE_INDEXING_CREDENTIALS") or "").strip()
-
-print(
-    f"🔑 APIs loaded: Gemini={bool(GEMINI_KEY)}, ZenMux={bool(ZENMUX_KEY)}, "
-    f"OpenRouter={bool(OPENROUTER_KEY)}, Bazaar={bool(BAZAAR_KEY)}, "
-    f"AI Native={bool(AI_NATIVE_KEY)}, OpenAI={bool(OPENAI_KEY)}, "
-    f"Indexing={bool(GOOGLE_INDEXING_CREDENTIALS)}"
-)
-
-# ==================== FEEDS (18 VERIFIED SOURCES) ====================
 FEEDS = [
-    # Google News (Tier-1 countries)
     {"url": "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en", "source": "Google News US", "category": "Technology"},
     {"url": "https://news.google.com/rss/headlines/section/topic/SPORTS?hl=en-GB&gl=GB&ceid=GB:en", "source": "Google News UK", "category": "Sports"},
     {"url": "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-CA&gl=CA&ceid=CA:en", "source": "Google News Canada", "category": "Business"},
@@ -71,14 +52,12 @@ FEEDS = [
     {"url": "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-DE&gl=DE&ceid=DE:en", "source": "Google News Germany", "category": "War"},
     {"url": "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-IN&gl=IN&ceid=IN:en", "source": "Google News India", "category": "Financial"},
     {"url": "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-JP&gl=JP&ceid=JP:en", "source": "Google News Japan", "category": "Technology"},
-    # BBC News
     {"url": "https://feeds.bbci.co.uk/news/technology/rss.xml", "source": "BBC News", "category": "Technology"},
     {"url": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml", "source": "BBC News", "category": "Science"},
     {"url": "https://feeds.bbci.co.uk/sport/rss.xml", "source": "BBC Sport", "category": "Sports"},
     {"url": "https://feeds.bbci.co.uk/news/business/rss.xml", "source": "BBC News", "category": "Business"},
     {"url": "https://feeds.bbci.co.uk/news/politics/rss.xml", "source": "BBC News", "category": "Political"},
     {"url": "https://feeds.bbci.co.uk/news/education/rss.xml", "source": "BBC News", "category": "Educational"},
-    # The New York Times
     {"url": "https://rss.nytimes.com/services/xml/rss/nyt/Technology.xml", "source": "The New York Times", "category": "Technology"},
     {"url": "https://rss.nytimes.com/services/xml/rss/nyt/Science.xml", "source": "The New York Times", "category": "Science"},
     {"url": "https://rss.nytimes.com/services/xml/rss/nyt/Sports.xml", "source": "The New York Times", "category": "Sports"},
@@ -86,413 +65,270 @@ FEEDS = [
     {"url": "https://rss.nytimes.com/services/xml/rss/nyt/Economy.xml", "source": "The New York Times", "category": "Financial"},
 ]
 
-# ==================== SESSION ====================
-session = requests.Session()
-session.headers.update({
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/122.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
-})
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36", "Accept-Language": "en-US,en;q=0.9"})
+ARTICLES, SEEN_URLS, SEEN_TITLES = [], set(), set()
 
-ARTICLES = []
-SEEN_URLS = set()
-SEEN_TITLES = set()
+def wcount(t):
+    return len(re.findall(r"\b\w+\b", t or ""))
 
-# ==================== HELPERS ====================
-def normalize_title(title: str) -> str:
-    return re.sub(r"\W+", "", (title or "").lower())[:80]
+def norm_title(t):
+    return re.sub(r"\W+", "", (t or "").lower())[:80]
 
-def word_count(text: str) -> int:
-    return len(re.findall(r"\b\w+\b", text or ""))
-
-def resolve_google_news_url(link: str) -> str:
-    """Google News RSS links are base64 protobuf redirects. Resolve to publisher URL."""
+def resolve_url(link):
     if "news.google.com" not in link:
         return link
-
     try:
-        resp = session.get(link, allow_redirects=True, timeout=15)
-        final_url = resp.url
-        if final_url and "news.google.com" not in final_url:
-            return final_url
+        r = SESSION.get(link, allow_redirects=True, timeout=15)
+        if r.url and "news.google.com" not in r.url:
+            return r.url
     except Exception:
         pass
-
     try:
         m = re.search(r"/articles/([^?]+)", link)
         if m:
             raw = base64.urlsafe_b64decode(m.group(1) + "==")
-            found = re.search(rb"https?://[\x20-\x7e]+", raw)
-            if found:
-                return found.group(0).decode("utf-8", "ignore")
+            u = re.search(rb"https?://[\x20-\x7e]+", raw)
+            if u:
+                return u.group(0).decode("utf-8", "ignore")
     except Exception:
         pass
-
     return link
 
-def cloak_url(url: str) -> str:
+def cloak_url(url):
     if not CLOAK_LINK:
         return url
     sep = "&" if "?" in CLOAK_LINK else "?"
-    return f"{CLOAK_LINK}{sep}url={quote(url, safe='')}"
+    return CLOAK_LINK + sep + "url=" + quote(url, safe="")
 
-# ==================== ARTICLE EXTRACTION ====================
-def fetch_with_newspaper(url: str):
+def extract_article(url):
+    print("Extracting:", url[:70])
     try:
-        article = Article(url, language="en", headers=session.headers)
-        article.download()
-        article.parse()
-        content = (article.text or "").strip()
-        image = article.top_image or ""
-        description = (article.meta_description or "").strip()
-        if not description and content:
-            description = content[:200] + "..."
-        return content, image, description
-    except Exception as e:
-        print(f"   Newspaper extraction failed: {e}")
-        return "", "", ""
-
-def fetch_with_bs4_fallback(url: str):
-    try:
-        resp = session.get(url, timeout=15)
-        if resp.status_code != 200:
+        r = SESSION.get(url, timeout=15)
+        if r.status_code != 200:
             return "", "", ""
-        soup = BeautifulSoup(resp.text, "lxml")
+        soup = BeautifulSoup(r.text, "html.parser")
         for tag in soup(["script", "style", "nav", "header", "footer", "aside", "noscript", "iframe"]):
             tag.decompose()
-
-        description = ""
-        og_desc = soup.find("meta", property="og:description")
-        if og_desc and og_desc.get("content"):
-            description = og_desc["content"].strip()
-        else:
-            meta_desc = soup.find("meta", attrs={"name": "description"})
-            if meta_desc and meta_desc.get("content"):
-                description = meta_desc["content"].strip()
-
-        content = ""
-        selectors = ["article", "main", ".article-body", ".story-body", ".post-content", ".entry-content", ".content"]
-        for sel in selectors:
+        desc = ""
+        ogd = soup.find("meta", property="og:description") or soup.find("meta", attrs={"name": "description"})
+        if ogd and ogd.get("content"):
+            desc = ogd["content"].strip()
+        img = ""
+        ogi = soup.find("meta", property="og:image")
+        if ogi and ogi.get("content"):
+            img = ogi["content"].strip()
+        body = ""
+        for sel in ["article", "main", ".article-body", ".story-body", ".post-content", ".entry-content"]:
             el = soup.select_one(sel)
             if el:
-                paragraphs = el.find_all("p")
-                raw = " ".join(p.get_text(" ", strip=True) for p in paragraphs)
-                if len(raw) > 200:
-                    content = raw
+                raw = " ".join(p.get_text(" ", strip=True) for p in el.find_all("p"))
+                if len(raw) > 180:
+                    body = raw
                     break
-
-        if not content:
-            paragraphs = soup.find_all("p")
-            raw = " ".join(p.get_text(" ", strip=True) for p in paragraphs)
-            if len(raw) > 200:
-                content = raw
-
-        image = ""
-        og_img = soup.find("meta", property="og:image")
-        if og_img and og_img.get("content"):
-            image = og_img["content"].strip()
-        else:
-            for img in soup.find_all("img"):
-                src = img.get("src") or img.get("data-src") or ""
-                if src.startswith("http") and "logo" not in src.lower() and "icon" not in src.lower():
-                    image = src
-                    break
-
-        return content, image, description
+        if not body:
+            raw = " ".join(p.get_text(" ", strip=True) for p in soup.find_all("p"))
+            if len(raw) > 180:
+                body = raw
+        if not desc and body:
+            desc = body[:200] + "..."
+        return body, img, desc
     except Exception as e:
-        print(f"   BS4 fallback failed: {e}")
+        print("Extract error:", e)
         return "", "", ""
 
-def fetch_article_content_and_image(url: str):
-    print(f"📰 Extracting: {url[:75]}...")
-    content, image, description = fetch_with_newspaper(url)
-    if not content or len(content) < 150:
-        content, image, description = fetch_with_bs4_fallback(url)
-    return content, image, description
+def build_prompt(title, ctx):
+    return (
+        "Write a comprehensive original news article of at least 900 words.\n"
+        "Title: " + title + "\n"
+        "Context: " + (ctx or "")[:1800] + "\n"
+        "Requirements: Neutral journalistic tone, 3-4 subheadings using '## Subheading', "
+        "analysis and outlook, no placeholders, minimum 900 words."
+    )
 
-# ==================== AI GENERATION (900+ WORDS) ====================
-def build_prompt(title: str, context: str) -> str:
-    return f"""Write a comprehensive, original news article of at least 900 words based on the following context.
-
-**Title:** {title}
-**Source Context:** {context[:1800]}
-
-**Requirements:**
-- Write in a neutral, professional journalistic tone.
-- Include 3-4 clear subheadings formatted as markdown "## Subheading".
-- Provide analysis, background, implications, and a conclusion/outlook.
-- Do NOT include placeholders like "[...]" or "Read more at the source".
-- Do NOT copy sentences verbatim; synthesize and expand on the facts.
-- Minimum length: 900 words.
-"""
-
-def call_chat_completions(url: str, headers: dict, model: str, prompt: str, max_tokens: int = 3000):
+def chat_call(url, headers, model, prompt):
     try:
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "temperature": 0.7,
-        }
-        resp = requests.post(url, json=payload, headers=headers, timeout=45)
-        if resp.status_code == 200:
-            data = resp.json()
-            return data["choices"][0]["message"]["content"]
-        print(f"   Provider HTTP {resp.status_code}: {resp.text[:150]}")
+        r = requests.post(url, headers=headers, json={"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": 3000, "temperature": 0.7}, timeout=45)
+        if r.status_code == 200:
+            return r.json()["choices"][0]["message"]["content"]
+        print("API HTTP", r.status_code, url)
     except Exception as e:
-        print(f"   Provider error ({url}): {e}")
+        print("API error:", e)
     return None
 
-def summarize_with_gemini(title: str, context: str):
-    if not GEMINI_KEY:
+def ask_gemini(title, ctx):
+    k = KEYS["gemini"]
+    if not k:
         return None
-    prompt = build_prompt(title, context)
-    models = ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-flash-latest"]
-    for model in models:
+    p = build_prompt(title, ctx)
+    for m in ["gemini-1.5-flash", "gemini-2.0-flash", "gemini-flash-latest"]:
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_KEY}"
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"maxOutputTokens": 3000, "temperature": 0.7},
-            }
-            resp = requests.post(url, json=payload, timeout=45)
-            if resp.status_code == 200:
-                data = resp.json()
-                text = data["candidates"][0]["content"]["parts"][0]["text"]
-                if text:
-                    return text
-            else:
-                print(f"   Gemini ({model}) HTTP {resp.status_code}")
+            r = requests.post("https://generativelanguage.googleapis.com/v1beta/models/" + m + ":generateContent?key=" + k, json={"contents": [{"parts": [{"text": p}]}], "generationConfig": {"maxOutputTokens": 3000, "temperature": 0.7}}, timeout=45)
+            if r.status_code == 200:
+                return r.json()["candidates"][0]["content"]["parts"][0]["text"]
         except Exception as e:
-            print(f"   Gemini error ({model}): {e}")
+            print("Gemini error:", e)
     return None
 
-def summarize_with_zenmux(title: str, context: str):
-    if not ZENMUX_KEY:
-        return None
-    headers = {"Authorization": f"Bearer {ZENMUX_KEY}", "Content-Type": "application/json"}
-    return call_chat_completions(
-        "https://zenmux.ai/api/v1/chat/completions",
-        headers,
-        "openai/gpt-4o-mini",
-        build_prompt(title, context),
-    )
-
-def summarize_with_openrouter(title: str, context: str):
-    if not OPENROUTER_KEY:
-        return None
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_KEY}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": SITE_URL,
-        "X-Title": SITE_NAME,
-    }
-    return call_chat_completions(
-        "https://openrouter.ai/api/v1/chat/completions",
-        headers,
-        "openai/gpt-4o-mini",
-        build_prompt(title, context),
-    )
-
-def summarize_with_bazaar(title: str, context: str):
-    if not BAZAAR_KEY:
-        return None
-    headers = {"Authorization": f"Bearer {BAZAAR_KEY}", "Content-Type": "application/json"}
-    return call_chat_completions(
-        "https://api.bazaarlink.ai/v1/chat/completions",
-        headers,
-        "gpt-4o-mini",
-        build_prompt(title, context),
-    )
-
-def summarize_with_ai_native(title: str, context: str):
-    if not AI_NATIVE_KEY:
-        return None
-    headers = {"Authorization": f"Bearer {AI_NATIVE_KEY}", "Content-Type": "application/json"}
-    return call_chat_completions(
-        "https://api.ainative.studio/api/v1/chat/completions",
-        headers,
-        "gpt-4",
-        build_prompt(title, context),
-    )
-
-def summarize_with_openai(title: str, context: str):
-    if not OPENAI_KEY:
-        return None
-    headers = {"Authorization": f"Bearer {OPENAI_KEY}", "Content-Type": "application/json"}
-    return call_chat_completions(
-        "https://api.openai.com/v1/chat/completions",
-        headers,
-        "gpt-4o-mini",
-        build_prompt(title, context),
-    )
-
-def generate_ai_content(title: str, content: str, description: str):
-    if content and len(content) > 150:
-        context_text = content[:2000]
-    elif description and len(description) > 50:
-        context_text = description
-    else:
-        context_text = f"Title: {title}. No detailed context available."
-
+def generate_ai(title, body, desc):
+    ctx = body[:2000] if len(body) > 150 else (desc if len(desc) > 50 else title)
+    p = build_prompt(title, ctx)
     providers = [
-        ("Gemini", summarize_with_gemini),
-        ("ZenMux", summarize_with_zenmux),
-        ("OpenRouter", summarize_with_openrouter),
-        ("Bazaar", summarize_with_bazaar),
-        ("AI Native", summarize_with_ai_native),
-        ("OpenAI", summarize_with_openai),
+        ("Gemini", lambda: ask_gemini(title, ctx)),
+        ("ZenMux", lambda: chat_call("https://zenmux.ai/api/v1/chat/completions", {"Authorization": "Bearer " + KEYS["zenmux"], "Content-Type": "application/json"}, "openai/gpt-4o-mini", p) if KEYS["zenmux"] else None),
+        ("OpenRouter", lambda: chat_call("https://openrouter.ai/api/v1/chat/completions", {"Authorization": "Bearer " + KEYS["openrouter"], "Content-Type": "application/json"}, "openai/gpt-4o-mini", p) if KEYS["openrouter"] else None),
+        ("Bazaar", lambda: chat_call("https://api.bazaarlink.ai/v1/chat/completions", {"Authorization": "Bearer " + KEYS["bazaar"], "Content-Type": "application/json"}, "gpt-4o-mini", p) if KEYS["bazaar"] else None),
+        ("AINative", lambda: chat_call("https://api.ainative.studio/api/v1/chat/completions", {"Authorization": "Bearer " + KEYS["ainative"], "Content-Type": "application/json"}, "gpt-4", p) if KEYS["ainative"] else None),
+        ("OpenAI", lambda: chat_call("https://api.openai.com/v1/chat/completions", {"Authorization": "Bearer " + KEYS["openai"], "Content-Type": "application/json"}, "gpt-4o-mini", p) if KEYS["openai"] else None),
     ]
-
     for name, fn in providers:
-        result = fn(title, context_text)
-        if result and word_count(result) >= CONFIG["min_word_count"]:
-            print(f"   ✅ Generated {word_count(result)} words via {name}")
-            return result.strip(), name
-
+        res = fn()
+        if res and wcount(res) >= CFG["min_word_count"]:
+            print("Generated", wcount(res), "words via", name)
+            return res.strip(), name
     for name, fn in providers:
-        result = fn(title, context_text)
-        if result and len(result) > 500:
-            print(f"   ⚠️ Accepted {word_count(result)} words via {name} (below target)")
-            return result.strip(), name
+        res = fn()
+        if res and len(res) > 400:
+            print("Accepted", wcount(res), "words via", name)
+            return res.strip(), name
+    if len(body) > 200:
+        return body.strip(), "Scraped"
+    if len(desc) > 50:
+        return title + "\n\n" + desc, "RSS"
+    return title + "\n\nLatest coverage available at the original source.", "Fallback"
 
-    if content and len(content) > 200:
-        return content.strip(), "Scraped Source"
-    if description and len(description) > 50:
-        return f"{title}\n\n{description}", "RSS Summary"
-    return f"{title}\n\nThis article covers recent developments. Check the original source for full details.", "Fallback"
-
-# ==================== FEED FETCHING ====================
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=8))
-def fetch_feed(url: str):
-    resp = session.get(url, timeout=30)
-    resp.raise_for_status()
-    return feedparser.parse(resp.text)
+def fetch_feed(url):
+    r = SESSION.get(url, timeout=30)
+    r.raise_for_status()
+    return feedparser.parse(r.text)
 
-def process_feed(feed_config: dict):
-    url = feed_config["url"]
-    source = feed_config["source"]
-    category = feed_config["category"]
-
-    print(f"\n📡 Fetching feed: {source} - {category}")
+def process_feed(fc):
+    print("Feed:", fc["source"], "-", fc["category"])
     try:
-        feed = fetch_feed(url)
+        feed = fetch_feed(fc["url"])
     except Exception as e:
-        print(f"   ❌ Failed to fetch {source}: {e}")
+        print("Feed failed:", e)
         return
-
-    entries = getattr(feed, "entries", []) or []
-    if not entries:
-        print(f"   ⚠️ No entries found for {source} ({category})")
-        return
-
-    for entry in entries[: CONFIG["max_entries_per_feed"]]:
-        raw_link = entry.get("link", "")
-        title = (entry.get("title", "") or "").strip()
-        published = entry.get("published", "") or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        rss_summary = entry.get("summary", "") or ""
-
+    for e in (feed.entries or [])[: CFG["max_entries_per_feed"]]:
+        raw_link = e.get("link", "")
+        title = (e.get("title", "") or "").strip()
+        pub = e.get("published", "") or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        rss_sum = e.get("summary", "") or ""
         if not raw_link or not title:
             continue
-
-        link = resolve_google_news_url(raw_link)
-        norm_title = normalize_title(title)
-
-        if link in SEEN_URLS or (norm_title and norm_title in SEEN_TITLES):
+        link = resolve_url(raw_link)
+        nt = norm_title(title)
+        if link in SEEN_URLS or (nt and nt in SEEN_TITLES):
             continue
         SEEN_URLS.add(link)
-        if norm_title:
-            SEEN_TITLES.add(norm_title)
+        if nt:
+            SEEN_TITLES.add(nt)
+        aid = hashlib.md5(link.encode("utf-8")).hexdigest()[:12]
+        body, img, desc = extract_article(link)
+        ai_text, gen = generate_ai(title, body if len(body) > 200 else rss_sum, desc or rss_sum)
+        summ = (desc or rss_sum or ai_text)[:220].strip()
+        ARTICLES.append({"id": aid, "title": title, "link": link, "outbound_link": cloak_url(link), "local_url": SITE_URL + "/articles/" + aid + ".html", "source": fc["source"], "category": fc["category"], "published": pub, "summary": summ, "content": ai_text, "image": img, "generator": gen, "word_count": wcount(ai_text), "created_iso": datetime.now(timezone.utc).isoformat()})
 
-        article_id = hashlib.md5(link.encode("utf-8")).hexdigest()[:12]
+CSS = ":root{--bg:#0f172a;--card:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--border:#334155}*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);line-height:1.65}a{color:var(--accent);text-decoration:none}header{background:#020617;border-bottom:1px solid var(--border);padding:1rem 1.5rem}.container{max-width:1100px;margin:0 auto;padding:1.5rem}.brand{font-size:1.35rem;font-weight:700;color:#fff}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:1.25rem}.card{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden}.card img{width:100%;height:180px;object-fit:cover}.card-body{padding:1rem}.badge{font-size:.75rem;font-weight:600;color:var(--accent);text-transform:uppercase}.meta{font-size:.8rem;color:var(--muted)}article.main{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.5rem}article.main img.hero{width:100%;max-height:420px;object-fit:cover;border-radius:8px}.cta{display:inline-block;margin-top:1rem;padding:.65rem 1.1rem;background:var(--accent);color:#020617;font-weight:700;border-radius:8px}footer{text-align:center;color:var(--muted);padding:2rem;border-top:1px solid var(--border)}"
 
-        content, image, description = fetch_article_content_and_image(link)
-        context_for_ai = content if len(content) > 200 else (rss_summary or title)
-        description_for_ai = description or rss_summary
+def write_file(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
 
-        ai_article, generator = generate_ai_content(title, context_for_ai, description_for_ai)
-
-        short_summary = (description_for_ai or ai_article)[:220].strip()
-        if len(short_summary) >= 215:
-            short_summary = short_summary.rsplit(" ", 1)[0] + "..."
-
-        outbound_link = cloak_url(link)
-        local_url = f"{SITE_URL}/articles/{article_id}.html"
-
-        ARTICLES.append({
-            "id": article_id,
-            "title": title,
-            "link": link,
-            "outbound_link": outbound_link,
-            "local_url": local_url,
-            "source": source,
-            "category": category,
-            "published": published,
-            "summary": short_summary,
-            "content": ai_article,
-            "image": image,
-            "generator": generator,
-            "word_count": word_count(ai_article),
-            "created_iso": datetime.now(timezone.utc).isoformat(),
-        })
-        print(f"   ✅ Saved [{category}] {title[:70]}... ({word_count(ai_article)} words)")
-
-# ==================== MARKDOWN-TO-HTML FOR ARTICLE BODY ====================
-def render_article_body(markdown_text: str) -> str:
-    lines = (markdown_text or "").splitlines()
-    html_parts = []
-    in_list = False
-
-    for line in lines:
+def md_to_html(text):
+    out, in_ul = [], False
+    for line in (text or "").splitlines():
         s = line.strip()
         if not s:
-            if in_list:
-                html_parts.append("</ul>")
-                in_list = False
+            if in_ul:
+                out.append("</ul>")
+                in_ul = False
             continue
-
-        if s.startswith("### "):
-            if in_list:
-                html_parts.append("</ul>")
-                in_list = False
-            html_parts.append(f"<h3>{html.escape(s[4:])}</h3>")
-        elif s.startswith("## "):
-            if in_list:
-                html_parts.append("</ul>")
-                in_list = False
-            html_parts.append(f"<h2>{html.escape(s[3:])}</h2>")
-        elif s.startswith("# "):
-            if in_list:
-                html_parts.append("</ul>")
-                in_list = False
-            html_parts.append(f"<h2>{html.escape(s[2:])}</h2>")
+        if s.startswith("## "):
+            if in_ul:
+                out.append("</ul>")
+                in_ul = False
+            out.append("<h2>" + html.escape(s[3:]) + "</h2>")
         elif s.startswith("- ") or s.startswith("* "):
-            if not in_list:
-                html_parts.append("<ul>")
-                in_list = True
-            html_parts.append(f"<li>{html.escape(s[2:])}</li>")
+            if not in_ul:
+                out.append("<ul>")
+                in_ul = True
+            out.append("<li>" + html.escape(s[2:]) + "</li>")
         else:
-            if in_list:
-                html_parts.append("</ul>")
-                in_list = False
+            if in_ul:
+                out.append("</ul>")
+                in_ul = False
             safe = html.escape(s)
             safe = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe)
-            html_parts.append(f"<p>{safe}</p>")
+            out.append("<p>" + safe + "</p>")
+    if in_ul:
+        out.append("</ul>")
+    return "\n".join(out)
 
-    if in_list:
-        html_parts.append("</ul>")
-    return "\n".join(html_parts)
+def build_site(arts):
+    cats = sorted({a["category"] for a in arts})
+    secs = []
+    for cat in cats:
+        cards = []
+        for a in [x for x in arts if x["category"] == cat]:
+            im = ('<img src="' + html.escape(a["image"]) + '" alt="" loading="lazy">') if a["image"] else ""
+            cards.append('<div class="card">' + im + '<div class="card-body"><span class="badge">' + html.escape(cat) + " · " + html.escape(a["source"]) + '</span><h3><a href="/articles/' + a["id"] + '.html">' + html.escape(a["title"]) + '</a></h3><p class="meta">' + html.escape(a["summary"]) + '</p><span class="meta">' + html.escape(a["published"]) + " · " + str(a["word_count"]) + ' words</span></div></div>')
+        secs.append('<section><h2>' + html.escape(cat) + '</h2><div class="grid">' + "".join(cards) + '</div></section>')
+    idx = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + html.escape(SITE_NAME) + '</title><style>' + CSS + '</style></head><body><header><div class="container"><a class="brand" href="/">' + html.escape(SITE_NAME) + '</a></div></header><main class="container"><p class="meta">Updated ' + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") + " · " + str(len(arts)) + ' articles</p>' + ("".join(secs) or "<p>No articles.</p>") + '</main><footer>&copy; ' + str(datetime.now().year) + " " + html.escape(SITE_NAME) + '</footer></body></html>'
+    write_file(os.path.join(OUT, "index.html"), idx)
+    for a in arts:
+        hero = ('<img class="hero" src="' + html.escape(a["image"]) + '" alt="">') if a["image"] else ""
+        ld = json.dumps({"@context": "https://schema.org", "@type": "NewsArticle", "headline": a["title"], "datePublished": a["created_iso"], "articleSection": a["category"], "mainEntityOfPage": a["local_url"]})
+        page = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' + html.escape(a["title"]) + " - " + html.escape(SITE_NAME) + '</title><meta name="description" content="' + html.escape(a["summary"]) + '"><link rel="canonical" href="' + html.escape(a["local_url"]) + '"><script type="application/ld+json">' + ld + '</script><style>' + CSS + '</style></head><body><header><div class="container"><a class="brand" href="/">' + html.escape(SITE_NAME) + '</a></div></header><main class="container"><article class="main"><span class="badge">' + html.escape(a["category"]) + " · " + html.escape(a["source"]) + '</span><h1>' + html.escape(a["title"]) + '</h1><p class="meta">' + html.escape(a["published"]) + " · " + str(a["word_count"]) + ' words</p>' + hero + md_to_html(a["content"]) + '<p><a class="cta" href="' + html.escape(a["outbound_link"]) + '" target="_blank" rel="nofollow noopener">Read original at ' + html.escape(a["source"]) + '</a></p><p><a href="/">&larr; Back</a></p></article></main><footer>&copy; ' + str(datetime.now().year) + " " + html.escape(SITE_NAME) + '</footer></body></html>'
+        write_file(os.path.join(OUT, "articles", a["id"] + ".html"), page)
+    sm = ['<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">', "<url><loc>" + SITE_URL + "/</loc><priority>1.0</priority></url>"]
+    for a in arts:
+        sm.append("<url><loc>" + html.escape(a["local_url"]) + "</loc><lastmod>" + a["created_iso"] + "</lastmod></url>")
+    sm.append("</urlset>")
+    write_file(os.path.join(OUT, "sitemap.xml"), "\n".join(sm))
+    write_file(os.path.join(OUT, "robots.txt"), "User-agent: *\nAllow: /\nSitemap: " + SITE_URL + "/sitemap.xml\n")
+    write_file(os.path.join(OUT, "articles.json"), json.dumps(arts, indent=2, ensure_ascii=False))
+    print("Site generated:", len(arts), "articles")
 
-# ==================== STATIC SITE GENERATION ====================
-BASE_CSS = """
-:root{--bg:#0f172a;--card:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--border:#334155}
-*{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.65}
-a{color:var(--accent);text-decoration:none}
-a:hover{text-decoration:underline}
-header{background:#020617;border-bottom:1px solid var(--border);padding:1rem 1.5rem;position:sticky;top:0;z-index:10}
-.container{max-width:1100px;margin:0 auto;padding:
+def submit_indexing(urls):
+    if not G_CREDS or not service_account:
+        print("Skipping indexing (no creds or lib)")
+        return
+    try:
+        raw = G_CREDS.strip()
+        if raw.startswith('"') and raw.endswith('"'):
+            raw = raw[1:-1].replace('\\n', '\n').replace('\\"', '"')
+        info = json.loads(raw)
+        creds = service_account.Credentials.from_service_account_info(info, scopes=["https://www.googleapis.com/auth/indexing"])
+        authed = AuthorizedSession(creds)
+        for u in urls[:200]:
+            try:
+                r = authed.post("https://indexing.googleapis.com/v3/urlNotifications:publish", json={"url": u, "type": "URL_UPDATED"}, timeout=20)
+                print("Indexing", r.status_code, u)
+            except Exception as e:
+                print("Indexing err:", e)
+    except Exception as e:
+        print("Indexing setup non-fatal error:", e)
+
+def main():
+    if "--index-only" in sys.argv:
+        p = os.path.join(OUT, "articles.json")
+        urls = [SITE_URL + "/"]
+        if os.path.exists(p):
+            try:
+                urls += [a["local_url"] for a in json.load(open(p, encoding="utf-8")) if "local_url" in a]
+            except Exception as e:
+                print("Read articles error:", e)
+        submit_indexing(urls)
+        return
+    print("Building site:", SITE_URL)
+    for fc in FEEDS:
+        process_feed(fc)
+    ARTICLES.sort(key=lambda x: x["created_iso"], reverse=True)
+    build_site(ARTICLES)
+    print("Build complete.")
+
+if __name__ == "__main__":
+    main()
