@@ -19,6 +19,17 @@ try:
 except Exception:
     service_account = AuthorizedSession = None
 
+OLD_DIRECT_MARKERS = ['effectivecpmnetwork.com/pqxbs4r0q', 'effectivecpmnetwork.com/iiuhf0b3d6']
+
+def valid_direct_link(u):
+    if not u or not isinstance(u, str):
+        return False
+    u = u.strip()
+    if not u.startswith('http://') and not u.startswith('https://'):
+        return False
+    low = u.lower()
+    return not any(m in low for m in OLD_DIRECT_MARKERS)
+
 def load_cfg():
     raw = {}
     if os.path.exists('config.json'):
@@ -47,8 +58,6 @@ def load_cfg():
     raw.setdefault('google_analytics', {'header': '', 'body': ''})
     raw.setdefault('google_search_console', '')
     raw.setdefault('mondiad_meta', '')
-    raw.setdefault('exit_direct_link', ads.get('adsterra', {}).get('direct_link', ''))
-    raw.setdefault('cloak_direct_link', os.getenv('CLOAK_DIRECT_LINK', raw.get('exit_direct_link', '')))
     return raw
 
 CFG = load_cfg()
@@ -63,8 +72,33 @@ AADS = ADS.get('aads', {})
 GA = CFG.get('google_analytics', {})
 GSC_META = CFG.get('google_search_console', '')
 MND_META = CFG.get('mondiad_meta', '')
-EXIT_LINK = CFG.get('exit_direct_link') or ADST.get('direct_link', '')
-CLOAK_BASE = CFG.get('cloak_direct_link') or EXIT_LINK
+
+def collect_links():
+    cands = []
+    def add(val):
+        if isinstance(val, list):
+            for x in val:
+                add(x)
+        elif isinstance(val, str):
+            for part in re.split(r'[,\s]+', val.strip()):
+                if part and valid_direct_link(part) and part not in cands:
+                    cands.append(part)
+    add(ADST.get('direct_links'))
+    add(ADST.get('direct_link'))
+    add(ADST.get('smart_link'))
+    add(CFG.get('exit_direct_links'))
+    add(CFG.get('exit_direct_link'))
+    add(CFG.get('cloak_direct_links'))
+    add(CFG.get('cloak_direct_link'))
+    env_cloak = os.getenv('CLOAK_DIRECT_LINK', '')
+    if env_cloak:
+        add(env_cloak)
+    return cands
+
+ALL_LINKS = collect_links()
+CLOAK_LINKS = ALL_LINKS[:] if ALL_LINKS else []
+EXIT_LINKS = ALL_LINKS[:] if ALL_LINKS else []
+print('Verified Adsterra direct/cloak/exit links:', len(ALL_LINKS), ALL_LINKS)
 
 KEYS = {
     'gemini': (os.getenv('GEMINI_API_KEY') or '').strip(),
@@ -201,11 +235,20 @@ def resolve_gnews_url(link):
         pass
     return link
 
-def cloak_url(url):
-    if not CLOAK_BASE:
+def pick_link(links, seed):
+    if not links:
+        return ''
+    if len(links) == 1:
+        return links[0]
+    idx = int(hashlib.md5(seed.encode('utf-8')).hexdigest()[:8], 16) % len(links)
+    return links[idx]
+
+def cloak_url(url, seed=''):
+    base = pick_link(CLOAK_LINKS, seed or url)
+    if not base:
         return url
-    sep = '&' if '?' in CLOAK_BASE else '?'
-    return CLOAK_BASE + sep + 'url=' + quote(url, safe='')
+    sep = '&' if '?' in base else '?'
+    return base + sep + 'url=' + quote(url, safe='')
 
 def make_unique_svg(category, title, aid):
     h = int(hashlib.md5((aid + title).encode('utf-8')).hexdigest()[:6], 16)
@@ -228,7 +271,7 @@ def make_unique_svg(category, title, aid):
     )
     return 'data:image/svg+xml;charset=utf-8,' + quote(svg)
 
-BAD_HOSTS = ['news.google.com', 'gstatic.com', 'googleusercontent.com', 'google.com', 'doubleclick.net', 'adservice.google', 'googletagmanager.com', 'google-analytics.com', 'a-ads.com', 'effectivecpmnetwork.com']
+BAD_HOSTS = ['news.google.com', 'gstatic.com', 'googleusercontent.com', 'google.com', 'doubleclick.net', 'adservice.google', 'googletagmanager.com', 'google-analytics.com', 'a-ads.com', 'effectivecpmnetwork.com', 'asiafilm.org', 'auctionr.org']
 
 def clean_img_url(u, base):
     if not u or not isinstance(u, str):
@@ -576,8 +619,11 @@ def process_feed(fc):
             summ = clean_html_text(ai_text)[:220]
         if len(summ) > 220:
             summ = summ[:217].rsplit(' ', 1)[0] + '...'
+        outbound = cloak_url(link, aid)
+        exit_link = pick_link(EXIT_LINKS, aid)
         ARTICLES.append({
-            'id': aid, 'title': title, 'link': link, 'outbound_link': cloak_url(link),
+            'id': aid, 'title': title, 'link': link, 'outbound_link': outbound,
+            'exit_link': exit_link,
             'local_url': SITE_URL + '/articles/' + aid + '.html', 'source': fc['source'],
             'category': fc['category'], 'published': pub, 'summary': summ,
             'content': ai_text, 'image': img, 'fallback_image': fb_svg,
@@ -671,16 +717,17 @@ def extract_script_attrs(script_html):
             attrs[k] = str(v)
     return src, attrs
 
-def common_scripts():
+def common_scripts(article_exit_link=''):
     inter_src, inter_attrs = extract_script_attrs(MND.get('interstitial', '') if MND.get('enabled') else '')
     social_src, _ = extract_script_attrs(ADST.get('social_bar', ''))
     litert_url = 'https://cdn.jsdelivr.net/npm/@litertjs/core/dist/litert.min.js'
+    exits = EXIT_LINKS[:] if EXIT_LINKS else ([article_exit_link] if article_exit_link else [])
     cfg_js = {
         'litert': litert_url,
         'interSrc': inter_src or '',
         'interAttrs': inter_attrs,
         'socialSrc': social_src or '',
-        'exitLink': EXIT_LINK or '',
+        'exitLinks': exits,
     }
     js = (
         '(function(){'
@@ -691,7 +738,7 @@ def common_scripts():
         'setTimeout(function(){if(CFG.socialSrc)loadScript(CFG.socialSrc,null);},1500);'
         'setTimeout(function(){if(CFG.interSrc&&!sessionStorage.getItem("mnd_interstitial")){sessionStorage.setItem("mnd_interstitial","1");loadScript(CFG.interSrc,CFG.interAttrs);}},2200);'
         '});'
-        'if(CFG.exitLink){var fired=false;function go(){if(fired)return;if(sessionStorage.getItem("exit_ad"))return;fired=true;sessionStorage.setItem("exit_ad","1");window.open(CFG.exitLink,"_blank","noopener");}document.addEventListener("mouseleave",function(e){if(e.clientY<=0)go();});}'
+        'if(CFG.exitLinks&&CFG.exitLinks.length){var fired=false;function go(){if(fired)return;if(sessionStorage.getItem("exit_ad"))return;fired=true;sessionStorage.setItem("exit_ad","1");var idx=Math.floor(Math.random()*CFG.exitLinks.length);window.open(CFG.exitLinks[idx],"_blank","noopener");}document.addEventListener("mouseleave",function(e){if(e.clientY<=0)go();});}'
         '})();'
     )
     return '<script>' + js + '</script>'
@@ -799,7 +846,7 @@ def build_articles_site(arts):
             '<p class="meta">Written and verified by the ' + html.escape(SITE_NAME) + ' Editorial Desk. We synthesize verified public reporting and follow strict attribution policies. Read our <a href="/editorial-policy.html">Editorial Policy</a>.</p></section>'
             '<p><a href="/">&larr; Back to all news</a></p>'
             '</article></main><footer>&copy; ' + str(datetime.now().year) + ' ' + html.escape(SITE_NAME) + ' · <a href="/about.html">About</a> · <a href="/privacy.html">Privacy</a></footer>'
-            + common_scripts() + '</body></html>'
+            + common_scripts(a.get('exit_link', '')) + '</body></html>'
         )
         write_file(os.path.join(OUT, 'articles', a['id'] + '.html'), page + art)
 
