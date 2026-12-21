@@ -114,7 +114,6 @@ def resolve_google_news_url(link: str) -> str:
     if "news.google.com" not in link:
         return link
 
-    # Try HTTP redirect first (works with rotated encoding)
     try:
         resp = session.get(link, allow_redirects=True, timeout=15)
         final_url = resp.url
@@ -123,7 +122,6 @@ def resolve_google_news_url(link: str) -> str:
     except Exception:
         pass
 
-    # Fallback: attempt base64 decode of CBMi payload
     try:
         m = re.search(r"/articles/([^?]+)", link)
         if m:
@@ -356,14 +354,12 @@ def generate_ai_content(title: str, content: str, description: str):
             print(f"   ✅ Generated {word_count(result)} words via {name}")
             return result.strip(), name
 
-    # Second pass: accept shorter AI result if nothing met 900 words
     for name, fn in providers:
         result = fn(title, context_text)
         if result and len(result) > 500:
             print(f"   ⚠️ Accepted {word_count(result)} words via {name} (below target)")
             return result.strip(), name
 
-    # Final fallback: scraped content or summary
     if content and len(content) > 200:
         return content.strip(), "Scraped Source"
     if description and len(description) > 50:
@@ -496,4 +492,7 @@ BASE_CSS = """
 :root{--bg:#0f172a;--card:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--border:#334155}
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.65}
-a{color:var(--a
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+header{background:#020617;border-bottom:1px solid var(--border);padding:1rem 1.5rem;position:sticky;top:0;z-index:10}
+.container{max-width:1100px;margin:0 auto;padding:
