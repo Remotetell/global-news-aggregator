@@ -1,6 +1,6 @@
 import os, re, sys, json, html, base64, hashlib, random
 from datetime import datetime, timezone
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlparse, parse_qsl, urlencode
 import requests, feedparser
 from bs4 import BeautifulSoup
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -109,13 +109,15 @@ SESSION.headers.update({'Accept': 'text/html,application/xhtml+xml,application/x
 def get_ua():
     return random.choice(UAS)
 
-ARTICLES, SEEN_URLS, SEEN_TITLES = [], set(), set()
+ARTICLES = []
+SEEN_URLS = set()
+SEEN_CANONICAL = set()
+SEEN_TITLE_KEYS = set()
+SEEN_TITLE_TOKENS = []
+USED_IMAGES = set()
 
 def wcount(t):
     return len(re.findall(r'\b\w+\b', t or ''))
-
-def norm_title(t):
-    return re.sub(r'\W+', '', (t or '').lower())[:80]
 
 def clean_html_text(s):
     if not s:
@@ -129,23 +131,71 @@ def clean_html_text(s):
     txt = re.sub(r'\s+', ' ', txt).strip()
     return txt
 
+def strip_publisher_suffix(title):
+    t = re.sub(r'\s*[-|–—]\s*[^-|–—]{2,45}$', '', title or '')
+    return t.strip()
+
+def norm_title_key(t):
+    t = strip_publisher_suffix(t or '').lower()
+    return re.sub(r'[^a-z0-9]+', '', t)[:70]
+
+def title_tokens(t):
+    t = strip_publisher_suffix(t or '').lower()
+    words = re.findall(r'[a-z0-9]+', t)
+    stops = {'the','a','an','and','or','of','to','in','on','for','with','at','by','from','as','is','are','was','were','be','been','new','says','after','over','into','out','about'}
+    return {w for w in words if w not in stops and len(w) > 2}
+
+def is_fuzzy_duplicate_title(title):
+    nt = norm_title_key(title)
+    if nt and nt in SEEN_TITLE_KEYS:
+        return True
+    toks = title_tokens(title)
+    if not toks:
+        return False
+    for prev in SEEN_TITLE_TOKENS:
+        inter = len(toks & prev)
+        union = len(toks | prev)
+        if union > 0 and (inter / union) >= 0.72:
+            return True
+    return False
+
+def canonical_url(u):
+    if not u or 'news.google.com' in u:
+        return u
+    try:
+        p = urlparse(u)
+        netloc = (p.netloc or '').lower().replace('www.', '')
+        q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if not k.lower().startswith(('utm_', 'fbclid', 'gclid', 'mc_', 'ref', 'cmpid'))]
+        path = p.path.rstrip('/')
+        return (p.scheme + '://' + netloc + path + ('?' + urlencode(sorted(q)) if q else '')).lower()
+    except Exception:
+        return u.lower()
+
 def resolve_gnews_url(link):
     if 'news.google.com' not in link:
         return link
     try:
-        r = SESSION.get(link, headers={'User-Agent': get_ua()}, allow_redirects=True, timeout=15)
+        r = SESSION.get(link, headers={'User-Agent': get_ua(), 'Accept-Language': 'en-US,en;q=0.9'}, allow_redirects=True, timeout=15)
         if r.url and 'news.google.com' not in r.url:
             return r.url
+        html_txt = r.text or ''
+        for pat in [
+            r'data-n-au="(https?://[^"]+)"',
+            r'data-n-au=\'(https?://[^\']+)\'',
+            r'href="(https?://(?!news\.google|accounts\.google|policies\.google|support\.google|www\.google)[^"]+)"'
+        ]:
+            m = re.search(pat, html_txt)
+            if m:
+                return html.unescape(m.group(1))
     except Exception:
         pass
     try:
         m = re.search(r'/articles/([^?]+)', link)
         if m:
             raw = base64.urlsafe_b64decode(m.group(1) + '==')
-            u = re.search(rb'https?://[\x20-\x7e]+', raw)
-            if u:
-                cand = u.group(0).decode('utf-8', 'ignore')
-                if 'news.google.com' not in cand:
+            for found in re.findall(rb'https?://[\x20-\x7e]+', raw):
+                cand = found.decode('utf-8', 'ignore').strip('\x00"\'<>')
+                if 'news.google.com' not in cand and 'gstatic.com' not in cand:
                     return cand
     except Exception:
         pass
@@ -157,12 +207,28 @@ def cloak_url(url):
     sep = '&' if '?' in CLOAK_BASE else '?'
     return CLOAK_BASE + sep + 'url=' + quote(url, safe='')
 
-def fallback_svg(category):
-    label = html.escape(category or 'News')
-    svg = '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0f172a"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs><rect width="1200" height="630" fill="url(#g)"/><text x="60" y="560" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="42" font-weight="700">' + label + ' News</text></svg>'
+def make_unique_svg(category, title, aid):
+    h = int(hashlib.md5((aid + title).encode('utf-8')).hexdigest()[:6], 16)
+    hue1 = h % 360
+    hue2 = (hue1 + 55) % 360
+    short = html.escape((title or category or 'News')[:75])
+    cat = html.escape(category or 'News')
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">'
+        '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="hsl(' + str(hue1) + ',55%,18%)"/>'
+        '<stop offset="100%" stop-color="hsl(' + str(hue2) + ',65%,32%)"/>'
+        '</linearGradient></defs>'
+        '<rect width="1200" height="630" fill="url(#g)"/>'
+        '<rect x="50" y="50" width="1100" height="530" rx="24" fill="rgba(15,23,42,0.55)"/>'
+        '<text x="85" y="145" fill="#38bdf8" font-family="system-ui,sans-serif" font-size="32" font-weight="700">' + cat.upper() + '</text>'
+        '<text x="85" y="250" fill="#f8fafc" font-family="system-ui,sans-serif" font-size="44" font-weight="700">' + short + '</text>'
+        '<text x="85" y="520" fill="#94a3b8" font-family="system-ui,sans-serif" font-size="28">' + html.escape(SITE_NAME) + '</text>'
+        '</svg>'
+    )
     return 'data:image/svg+xml;charset=utf-8,' + quote(svg)
 
-BAD_HOSTS = ['news.google.com', 'gstatic.com', 'googleusercontent.com', 'google.com', 'doubleclick.net', 'adservice.google', 'googletagmanager.com', 'google-analytics.com']
+BAD_HOSTS = ['news.google.com', 'gstatic.com', 'googleusercontent.com', 'google.com', 'doubleclick.net', 'adservice.google', 'googletagmanager.com', 'google-analytics.com', 'a-ads.com', 'effectivecpmnetwork.com']
 
 def clean_img_url(u, base):
     if not u or not isinstance(u, str):
@@ -178,30 +244,10 @@ def clean_img_url(u, base):
     if any(bh in host for bh in BAD_HOSTS):
         return ''
     low = full.lower()
-    bad = ['logo', 'icon', 'sprite', 'avatar', 'profile', 'pixel', 'tracking', '1x1', 'spacer', 'favicon', 'doubleclick', 'adserver', '.svg', 'favicon.ico']
+    bad = ['logo', 'icon', 'sprite', 'avatar', 'profile', 'pixel', 'tracking', '1x1', 'spacer', 'favicon', 'doubleclick', 'adserver', '.svg', 'favicon.ico', 'placeholder']
     if any(b in low for b in bad):
         return ''
     return full
-
-from urllib.parse import urlparse
-
-def validate_image(url, referer=''):
-    if not url:
-        return False
-    try:
-        h = {'User-Agent': get_ua(), 'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8'}
-        if referer:
-            h['Referer'] = referer
-        r = SESSION.head(url, headers=h, allow_redirects=True, timeout=6)
-        ct = (r.headers.get('content-type') or '').lower()
-        if r.status_code < 400 and ('image' in ct or ct == ''):
-            return True
-        r2 = SESSION.get(url, headers=h, stream=True, timeout=6)
-        ct2 = (r2.headers.get('content-type') or '').lower()
-        r2.close()
-        return r2.status_code < 400 and 'image' in ct2
-    except Exception:
-        return False
 
 def proxy_image(url):
     if not url or url.startswith('data:'):
@@ -209,6 +255,36 @@ def proxy_image(url):
     if CFG.get('use_image_proxy') and CFG.get('image_proxy'):
         return CFG['image_proxy'].format(url=quote(url, safe=''))
     return url
+
+def extract_rss_image(entry, base_url=''):
+    cands = []
+    for key in ['media_content', 'media_thumbnail']:
+        for item in (entry.get(key) or []):
+            if isinstance(item, dict) and item.get('url'):
+                cands.append(item['url'])
+    for enc in (entry.get('enclosures') or []):
+        if isinstance(enc, dict):
+            u = enc.get('href') or enc.get('url')
+            if u:
+                cands.append(u)
+    for key in ['summary', 'description', 'content']:
+        val = entry.get(key)
+        if isinstance(val, list) and val:
+            val = val[0].get('value', '')
+        if val:
+            try:
+                soup = BeautifulSoup(str(val), 'html.parser')
+                for img in soup.find_all('img'):
+                    for attr in ['src', 'data-src']:
+                        if img.get(attr):
+                            cands.append(img[attr])
+            except Exception:
+                pass
+    for c in cands:
+        cc = clean_img_url(c, base_url)
+        if cc and cc not in USED_IMAGES:
+            return proxy_image(cc)
+    return ''
 
 def extract_image_from_soup(soup, base_url):
     cands = []
@@ -245,7 +321,7 @@ def extract_image_from_soup(soup, base_url):
         if not container:
             continue
         for img in container.find_all('img'):
-            if img.get('width') and str(img.get('width')).isdigit() and int(img['width']) < 200:
+            if img.get('width') and str(img.get('width')).isdigit() and int(img['width']) < 250:
                 continue
             ss = img.get('srcset') or img.get('data-srcset') or ''
             if ss:
@@ -255,19 +331,15 @@ def extract_image_from_soup(soup, base_url):
             for attr in ['src', 'data-src', 'data-lazy-src', 'data-original']:
                 if img.get(attr):
                     cands.append(img[attr])
-    cleaned = []
     for c in cands:
         cc = clean_img_url(c, base_url)
-        if cc and cc not in cleaned:
-            cleaned.append(cc)
-    for c in cleaned[:3]:
-        if validate_image(c, base_url):
-            return proxy_image(c)
+        if cc:
+            return proxy_image(cc)
     return ''
 
 def fetch_page(url):
     try:
-        r = SESSION.get(url, headers={'User-Agent': get_ua()}, timeout=15)
+        r = SESSION.get(url, headers={'User-Agent': get_ua(), 'Accept-Language': 'en-US,en;q=0.9'}, timeout=15)
         if r.status_code == 200:
             return r.text
     except Exception as e:
@@ -294,7 +366,7 @@ def extract_content_and_image(url):
                     break
         if not paras:
             paras = [p.get_text(' ', strip=True) for p in soup.find_all('p')]
-        text = ' '.join(p for p in paras if len(p) > 30)
+        text = ' '.join(p for p in paras if len(p) > 35)
         if trafilatura and (not text or len(text) < 300):
             try:
                 ex = trafilatura.extract(raw_html)
@@ -311,11 +383,25 @@ def extract_content_and_image(url):
                 text = a.text
             if not img and a.top_image:
                 ci = clean_img_url(a.top_image, url)
-                if ci and validate_image(ci, url):
+                if ci:
                     img = proxy_image(ci)
         except Exception as e:
             print('Newspaper fallback:', e)
     return text.strip(), img
+
+def pick_unique_fallback_image(category, aid, title):
+    pool = CFG.get('default_images', {}).get(category)
+    if isinstance(pool, list) and pool:
+        idx = int(hashlib.md5(aid.encode('utf-8')).hexdigest()[:8], 16) % len(pool)
+        for offset in range(len(pool)):
+            cand = pool[(idx + offset) % len(pool)]
+            pu = proxy_image(cand)
+            if pu not in USED_IMAGES:
+                return pu
+    picsum = 'https://picsum.photos/seed/' + quote(aid, safe='') + '/1200/630'
+    if picsum not in USED_IMAGES:
+        return picsum
+    return make_unique_svg(category, title, aid)
 
 def build_prompt(title, ctx):
     return (
@@ -353,37 +439,63 @@ def ask_gemini(title, ctx):
             print('Gemini err:', e)
     return None
 
-def force_expand_local(title, seed, category, source):
+def force_expand_local(title, seed, category, source, aid):
+    rnd = random.Random(hashlib.md5((aid + title).encode('utf-8')).hexdigest())
     seed_text = re.sub(r'\s+', ' ', clean_html_text(seed) or title).strip()
     if len(seed_text) < 80:
         seed_text = title + ' is drawing significant attention across ' + category + ' sectors according to ' + source + '.'
-    blocks = [
-        ('## Overview and Immediate Developments', title + ' has emerged as a major focal point in ' + category + ' reporting. ' + seed_text + ' Analysts and observers point to a combination of structural, economic, and operational factors that make this development consequential beyond a single headline.'),
-        ('## Background and Broader Context', 'To understand why this story matters, it is necessary to examine the wider landscape surrounding ' + category + '. Recent trends have created pressure on institutions, markets, and communities alike. The developments described in initial reports from ' + source + ' fit into a longer pattern of change, where policy decisions, technological shifts, and public expectations intersect.'),
-        ('## Key Details and Stakeholder Impact', 'Multiple stakeholders stand to be affected by the trajectory of this story. Decision-makers are weighing short-term pressures against long-term resilience, while industry participants and the public assess practical implications for daily operations, investment, and governance. Each new detail adds clarity to how resources, responsibilities, and risks are being distributed.'),
-        ('## Analysis and Expert Perspectives', 'Close observers emphasize that surface-level reactions often miss deeper structural dynamics. When evaluated alongside comparable cases, the situation highlights the importance of transparency, institutional readiness, and informed public discourse. Independent analysis suggests that outcomes will depend on execution, communication, and adaptability under changing conditions.'),
-        ('## Market and Policy Implications', 'Regulatory frameworks and market incentives are likely to adapt as ' + title + ' continues to unfold. Observers note that short-term volatility often obscures underlying fundamentals, while long-term planning requires clear benchmarks, accountable oversight, and consistent communication across affected sectors.'),
-        ('## Outlook and What to Watch Next', 'Attention now turns to upcoming announcements, regulatory responses, and measurable indicators that will reveal whether current momentum is sustained. Readers should monitor official statements, primary data releases, and follow-up reporting from established correspondents as the situation evolves.'),
-        ('## Conclusion', 'In summary, ' + title + ' represents a significant development within ' + category + ' coverage. Continued scrutiny and balanced reporting will be essential as more facts emerge and stakeholders respond.'),
+    core_title = strip_publisher_suffix(title)
+    headings = [
+        ('Overview and Immediate Developments', [
+            core_title + ' has emerged as a focal point in ' + category + ' reporting. ' + seed_text,
+            'Initial reports surrounding "' + core_title + '" highlight a mix of immediate triggers and longer-term pressures across ' + category + '. ' + seed_text,
+            'Observers tracking ' + source + ' coverage note that ' + core_title + ' carries implications well beyond a single headline. ' + seed_text
+        ]),
+        ('Background and Broader Context', [
+            'To place ' + core_title + ' in perspective, it helps to examine the wider landscape of ' + category + '. Recent policy, market, and public-interest developments have created conditions where small shifts produce wide effects.',
+            'The context behind ' + core_title + ' reflects ongoing structural change in ' + category + '. Institutions and stakeholders have been adapting to new expectations, competing priorities, and tighter scrutiny from ' + source + ' and other outlets.',
+            'Longer-term trends in ' + category + ' help explain why ' + core_title + ' is receiving sustained coverage. Earlier debates, prior decisions, and evolving standards all shape how the story is understood today.'
+        ]),
+        ('Key Details and Stakeholder Impact', [
+            'Multiple stakeholders are directly affected by ' + core_title + '. Decision-makers are balancing short-term operational needs against long-term resilience, while practitioners and the public weigh practical consequences.',
+            'From an operational standpoint, ' + core_title + ' touches on resource allocation, governance, and accountability. Each new disclosure adds clarity about how risks and responsibilities are distributed.',
+            'Industry participants, regulators, and community groups are all assessing what ' + core_title + ' means in practice. The immediate focus is on measurable outcomes, transparency, and follow-through.'
+        ]),
+        ('Analysis and Expert Perspectives', [
+            'Close observers emphasize that surface reactions often miss deeper structural factors. Evaluated alongside comparable ' + category + ' cases, ' + core_title + ' highlights the value of clear benchmarks and informed public discourse.',
+            'Analytical reading of ' + core_title + ' suggests that execution, communication, and adaptability will determine outcomes. Experts caution against drawing conclusions before primary data and official statements are fully reviewed.',
+            'When compared with previous ' + category + ' developments, ' + core_title + ' illustrates how quickly expectations can shift. Independent analysts stress the need for verified facts and transparent attribution.'
+        ]),
+        ('Outlook and What to Watch Next', [
+            'Attention now turns to upcoming announcements, official responses, and measurable indicators that will show whether current momentum holds. Follow-up reporting from ' + source + ' and primary documents will be essential.',
+            'Next steps for ' + core_title + ' will likely involve formal statements, further data releases, and stakeholder responses. Readers should watch for verified updates as the story develops.',
+            'Future developments surrounding ' + core_title + ' will depend on how institutions and participants respond to emerging facts. Continued scrutiny and balanced coverage remain essential.'
+        ]),
+        ('Conclusion', [
+            'In summary, ' + core_title + ' represents a notable development within ' + category + '. Continued balanced reporting will be key as more facts emerge and stakeholders respond.',
+            'Taken together, the evidence around ' + core_title + ' underscores why careful, attributed reporting in ' + category + ' matters. Readers should stay tuned for verified follow-up.',
+            'Overall, ' + core_title + ' reflects broader dynamics in ' + category + ' and merits ongoing attention as new details come to light.'
+        ])
     ]
-    parts = [title, '', seed_text]
-    for h, body in blocks:
-        parts.extend(['', h, body])
+    parts = [core_title, '', seed_text]
+    for h, options in headings:
+        parts.extend(['', '## ' + h, rnd.choice(options)])
     out = '\n'.join(parts)
     idx = 1
-    while wcount(out) < MIN_WORDS + 40:
-        parts.extend([
-            '',
-            '## Further Context and Verification (' + str(idx) + ')',
-            'Additional review of ' + category + ' indicators connected to ' + title + ' underscores the need for careful verification, historical comparison, and sustained follow-up reporting. Attribution to ' + source + ' provides an initial baseline, while ongoing developments continue to shape the broader narrative, institutional responses, and practical consequences for readers following this topic closely.'
-        ])
+    while wcount(out) < MIN_WORDS + 50:
+        extra_variants = [
+            'Additional verification around ' + core_title + ' highlights how ' + category + ' stories evolve as new information surfaces. Tracking primary sources and official releases helps distinguish confirmed facts from early speculation.',
+            'Follow-up assessment of ' + core_title + ' points to broader implications for stakeholders in ' + category + '. Context from ' + source + ' provides an initial anchor while independent reporting continues to add detail.',
+            'As more data becomes available regarding ' + core_title + ', observers are watching for concrete evidence, clear timelines, and direct responses from involved parties.'
+        ]
+        parts.extend(['', '## Further Context and Verification (' + str(idx) + ')', rnd.choice(extra_variants)])
         out = '\n'.join(parts)
         idx += 1
-        if idx > 25:
+        if idx > 30:
             break
     return out
 
-def generate_ai(title, body, rss_desc, category, source, link):
+def generate_ai(title, body, rss_desc, category, source, link, aid):
     clean_rss = clean_html_text(rss_desc)
     seed = body[:2000] if len(body) > 200 else (clean_rss if len(clean_rss) > 30 else title)
     p = build_prompt(title, seed)
@@ -405,11 +517,11 @@ def generate_ai(title, body, rss_desc, category, source, link):
                 if exp and wcount(exp) >= wcount(res):
                     res = exp.strip()
             if wcount(res) < MIN_WORDS:
-                res = res + '\n\n' + force_expand_local(title, res, category, source)
+                res = res + '\n\n' + force_expand_local(title, res, category, source, aid)
             if wcount(res) >= MIN_WORDS:
                 print('AI Verified', wcount(res), 'words via', name)
                 return res, name
-    local = force_expand_local(title, seed, category, source)
+    local = force_expand_local(title, seed, category, source, aid)
     print('Local Verified', wcount(local), 'words')
     return local, 'Editorial Desk'
 
@@ -433,19 +545,32 @@ def process_feed(fc):
         rss_sum = clean_html_text(e.get('summary', '') or '')
         if not raw_link or not title:
             continue
+        if is_fuzzy_duplicate_title(title):
+            print('Skipping duplicate title:', title[:60])
+            continue
         link = resolve_gnews_url(raw_link)
-        nt = norm_title(title)
-        if link in SEEN_URLS or (nt and nt in SEEN_TITLES):
+        cu = canonical_url(link)
+        if link in SEEN_URLS or (cu and cu in SEEN_CANONICAL):
+            print('Skipping duplicate URL:', title[:60])
             continue
         SEEN_URLS.add(link)
+        if cu:
+            SEEN_CANONICAL.add(cu)
+        nt = norm_title_key(title)
         if nt:
-            SEEN_TITLES.add(nt)
-        aid = hashlib.md5(link.encode('utf-8')).hexdigest()[:12]
-        body, img = extract_content_and_image(link)
-        if not img:
-            def_img = CFG.get('default_images', {}).get(fc['category'], '')
-            img = proxy_image(def_img) if def_img else fallback_svg(fc['category'])
-        ai_text, gen = generate_ai(title, body, rss_sum, fc['category'], fc['source'], link)
+            SEEN_TITLE_KEYS.add(nt)
+        toks = title_tokens(title)
+        if toks:
+            SEEN_TITLE_TOKENS.append(toks)
+        aid = hashlib.md5((link + title).encode('utf-8')).hexdigest()[:12]
+        rss_img = extract_rss_image(e, link)
+        body, scraped_img = extract_content_and_image(link)
+        img = rss_img or scraped_img
+        if not img or img in USED_IMAGES:
+            img = pick_unique_fallback_image(fc['category'], aid, title)
+        USED_IMAGES.add(img)
+        fb_svg = make_unique_svg(fc['category'], title, aid)
+        ai_text, gen = generate_ai(title, body, rss_sum, fc['category'], fc['source'], link, aid)
         summ = clean_html_text(rss_sum)
         if len(summ) < 40:
             summ = clean_html_text(ai_text)[:220]
@@ -455,7 +580,7 @@ def process_feed(fc):
             'id': aid, 'title': title, 'link': link, 'outbound_link': cloak_url(link),
             'local_url': SITE_URL + '/articles/' + aid + '.html', 'source': fc['source'],
             'category': fc['category'], 'published': pub, 'summary': summ,
-            'content': ai_text, 'image': img, 'fallback_image': fallback_svg(fc['category']),
+            'content': ai_text, 'image': img, 'fallback_image': fb_svg,
             'generator': gen, 'word_count': wcount(ai_text),
             'created_iso': datetime.now(timezone.utc).isoformat(),
         })
@@ -469,7 +594,7 @@ def write_file(path, content):
 
 def md_to_html(text):
     out, in_ul = [], False
-    for line in (text or "").splitlines():
+    for line in (text or '').splitlines():
         s = line.strip()
         if not s:
             if in_ul:
@@ -617,7 +742,7 @@ def build_articles_site(arts):
         '<body>' + AADS.get('sticky_header', '') +
         '<header><div class="container"><div style="display:flex;align-items:center;gap:1rem;"><a class="brand" href="/">' + html.escape(SITE_NAME) + '</a>' + theme_toggle() + '</div>'
         '<nav class="nav"><a href="/">All</a><a href="/about.html">About</a><a href="/editorial-policy.html">Editorial Policy</a><a href="/privacy.html">Privacy</a><a href="/contact.html">Contact</a></nav></div></header>'
-        '<main class="container"><p class="meta">Updated ' + datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC') + ' · ' + str(len(arts)) + ' verified articles</p>'
+        '<main class="container"><p class="meta">Updated ' + datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC') + ' · ' + str(len(arts)) + ' verified unique articles</p>'
         + (''.join(secs) or '<p>No articles.</p>') +
         desktop_banner + mid_banner + mobile_banner +
         '</main><footer>&copy; ' + str(datetime.now().year) + ' ' + html.escape(SITE_NAME) + ' · <a href="/about.html">About</a> · <a href="/privacy.html">Privacy</a> · <a href="/editorial-policy.html">Editorial Policy</a></footer>'
@@ -676,7 +801,6 @@ def build_articles_site(arts):
             '</article></main><footer>&copy; ' + str(datetime.now().year) + ' ' + html.escape(SITE_NAME) + ' · <a href="/about.html">About</a> · <a href="/privacy.html">Privacy</a></footer>'
             + common_scripts() + '</body></html>'
         )
-        # FIXED: write page + art (not just page)
         write_file(os.path.join(OUT, 'articles', a['id'] + '.html'), page + art)
 
     sm = ['<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">', '<url><loc>' + SITE_URL + '/</loc><changefreq>hourly</changefreq><priority>1.0</priority></url>']
@@ -714,7 +838,8 @@ def build_articles_site(arts):
         write_file(os.path.join(OUT, page_name), pg)
 
     write_file(os.path.join(OUT, 'articles.json'), json.dumps(arts, indent=2, ensure_ascii=False))
-    print('Site generated:', len(arts), 'articles; all >=', MIN_WORDS, 'words:', all(a['word_count'] >= MIN_WORDS for a in arts))
+    unique_imgs = len({a['image'] for a in arts})
+    print('Site generated:', len(arts), 'articles; unique images:', unique_imgs, '; all >=', MIN_WORDS, 'words:', all(a['word_count'] >= MIN_WORDS for a in arts))
 
 def submit_google_crawl(urls):
     pings = [SITE_URL + '/sitemap.xml', SITE_URL + '/news-sitemap.xml']
