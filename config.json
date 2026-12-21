@@ -55,8 +55,8 @@
       "https://images.unsplash.com/photo-1521295121783-8a321d551ad2?auto=format&fit=crop&w=1200&q=80",
       "https://images.unsplash.com/photo-1575320181282-9afab399332c?auto=format&fit=crop&w=1200&q=80",
       "https://images.unsplash.com/photo-1569163139394-de4e4f43e4e3?auto=format&fit=crop&w=1200&q=80",
-      "https://images.unsplash.com/photo-1529107386315-e1a2ed48a620?auto=format&fit=crop&w=1200&q=80",
-      "https://images.unsplash.com/photo-1580128660010-fd027e1e587a?auto=format&fit=crop&w=1200&q=80"
+      "https://images.unsplash.com/photo-1580128660010-fd027e1e587a?auto=format&fit=crop&w=1200&q=80",
+      "https://images.unsplash.com/photo-1541872703-74c5e44368f9?auto=format&fit=crop&w=1200&q=80"
     ],
     "War": [
       "https://images.unsplash.com/photo-1504711434969-e33886168f5c?auto=format&fit=crop&w=1200&q=80",
@@ -98,8 +98,15 @@
       "dynamic": "<script async src='https://ss.mrmnd.com/dynamic.js' data-mnddynid='e8724078-1be1-4eb4-8031-2e95b787a4fb'></script>"
     },
     "adsterra": {
-      "direct_link": "https://www.effectivecpmnetwork.com/pqxbs4r0q?key=906787aaf091812e7824f389f3acf1bc",
-      "smart_link": "https://www.effectivecpmnetwork.com/iiuhf0b3d6?key=1c1ba50352ab2f0906152960b6d10d77",
+      "direct_links": [
+        "https://asiafilm.org/4/78435d090cb6d0af031285e325a8c9bf",
+        "https://auctionr.org/4/19079602598aab371d3b51bc6fbb0dce",
+        "https://asiafilm.org/4/77c85c45534bd3ad8369c0938b07a15b",
+        "https://asiafilm.org/4/0764fa0a931162be2df20f48b5ddeda1",
+        "https://asiafilm.org/4/676f89c0ea0f4de9f502340c571b637a"
+      ],
+      "direct_link": "https://asiafilm.org/4/78435d090cb6d0af031285e325a8c9bf",
+      "smart_link": "https://auctionr.org/4/19079602598aab371d3b51bc6fbb0dce",
       "social_bar": "<script src='https://pl30315484.effectivecpmnetwork.com/69/53/2c/69532c2740f1aaf945d1867d476d87cc.js'></script>",
       "banner_728x90": "<script>atOptions = {'key' : 'fe70e3d6b0cc5f0a036ef9833ca34d2a','format' : 'iframe','height' : 90,'width' : 728,'params' : {}};</script><script src='https://www.highperformanceformat.com/fe70e3d6b0cc5f0a036ef9833ca34d2a/invoke.js'></script>",
       "banner_468x60": "<script>atOptions = {'key' : 'c9c8bc1f42d4a237f25d6891ed92187b','format' : 'iframe','height' : 60,'width' : 468,'params' : {}};</script><script src='https://www.highperformanceformat.com/c9c8bc1f42d4a237f25d6891ed92187b/invoke.js'></script>",
@@ -116,6 +123,20 @@
   },
   "google_search_console": "<meta name='google-site-verification' content='zng8D6p1h0ssYPsuLPCMwRscYhqPvn57NUh4QvARxwY' />",
   "mondiad_meta": "<meta name='mnd-ver' content='r1yjwtbaxjbjxdp0587ow' />",
-  "exit_direct_link": "https://www.effectivecpmnetwork.com/pqxbs4r0q?key=906787aaf091812e7824f389f3acf1bc",
-  "cloak_direct_link": "https://www.effectivecpmnetwork.com/pqxbs4r0q?key=906787aaf091812e7824f389f3acf1bc"
+  "exit_direct_links": [
+    "https://asiafilm.org/4/78435d090cb6d0af031285e325a8c9bf",
+    "https://auctionr.org/4/19079602598aab371d3b51bc6fbb0dce",
+    "https://asiafilm.org/4/77c85c45534bd3ad8369c0938b07a15b",
+    "https://asiafilm.org/4/0764fa0a931162be2df20f48b5ddeda1",
+    "https://asiafilm.org/4/676f89c0ea0f4de9f502340c571b637a"
+  ],
+  "cloak_direct_links": [
+    "https://asiafilm.org/4/78435d090cb6d0af031285e325a8c9bf",
+    "https://auctionr.org/4/19079602598aab371d3b51bc6fbb0dce",
+    "https://asiafilm.org/4/77c85c45534bd3ad8369c0938b07a15b",
+    "https://asiafilm.org/4/0764fa0a931162be2df20f48b5ddeda1",
+    "https://asiafilm.org/4/676f89c0ea0f4de9f502340c571b637a"
+  ],
+  "exit_direct_link": "https://asiafilm.org/4/78435d090cb6d0af031285e325a8c9bf",
+  "cloak_direct_link": "https://asiafilm.org/4/78435d090cb6d0af031285e325a8c9bf"
 }
