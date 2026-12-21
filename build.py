@@ -1,6 +1,6 @@
-import os, re, sys, json, html, base64, hashlib, random, time
+import os, re, sys, json, html, base64, hashlib, random
 from datetime import datetime, timezone
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urljoin
 import requests, feedparser
 from bs4 import BeautifulSoup
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -20,39 +20,51 @@ except Exception:
     service_account = AuthorizedSession = None
 
 def load_cfg():
-    c = {}
+    raw = {}
     if os.path.exists('config.json'):
         try:
             with open('config.json', 'r', encoding='utf-8') as f:
-                c = json.load(f)
+                loaded = json.load(f)
+            if isinstance(loaded, list) and loaded:
+                raw = loaded[0] if isinstance(loaded[0], dict) else {}
+            elif isinstance(loaded, dict):
+                raw = loaded
         except Exception as e:
-            print('Config error:', e)
-    c.setdefault('site_url', os.getenv('SITE_URL', 'https://global-news-aggregator.pages.dev').rstrip('/'))
-    c.setdefault('site_name', 'Global News Aggregator')
-    c.setdefault('site_description', 'Independent global news coverage.')
-    c.setdefault('max_entries_per_feed', 5)
-    c.setdefault('min_word_count', 900)
-    c.setdefault('output_dir', 'dist')
-    c.setdefault('use_image_proxy', True)
-    c.setdefault('image_proxy', 'https://images.weserv.nl/?url={url}&w=1200&output=webp&q=80')
-    c.setdefault('default_images', {})
-    ads = c.setdefault('ads', {})
-    ads.setdefault('mondiad_interstitial_enabled', True)
-    ads.setdefault('mondiad_interstitial_script', '')
-    ads.setdefault('mondiad_dynamic_html', '')
-    ads.setdefault('adsterra_direct_link', '')
-    ads.setdefault('cloak_direct_link', os.getenv('CLOAK_DIRECT_LINK', ''))
-    ads.setdefault('exit_intent_enabled', True)
-    ads.setdefault('litert_script_url', 'https://cdn.jsdelivr.net/npm/@litertjs/core/dist/litert.min.js')
-    return c
+            print('Config parse error:', e)
+    raw.setdefault('site_url', os.getenv('SITE_URL', 'https://global-news-aggregator.pages.dev').rstrip('/'))
+    raw.setdefault('site_name', 'Global News Aggregator')
+    raw.setdefault('site_description', 'Independent global news coverage.')
+    raw.setdefault('max_entries_per_feed', 5)
+    raw.setdefault('min_word_count', 900)
+    raw.setdefault('output_dir', 'dist')
+    raw.setdefault('use_image_proxy', True)
+    raw.setdefault('image_proxy', 'https://images.weserv.nl/?url={url}&w=1200&output=webp&q=80')
+    raw.setdefault('default_images', {})
+    ads = raw.setdefault('ads', {})
+    ads.setdefault('mondiad', {})
+    ads.setdefault('adsterra', {})
+    ads.setdefault('aads', {})
+    raw.setdefault('google_analytics', {'header': '', 'body': ''})
+    raw.setdefault('google_search_console', '')
+    raw.setdefault('mondiad_meta', '')
+    raw.setdefault('exit_direct_link', ads.get('adsterra', {}).get('direct_link', ''))
+    raw.setdefault('cloak_direct_link', os.getenv('CLOAK_DIRECT_LINK', raw.get('exit_direct_link', '')))
+    return raw
 
 CFG = load_cfg()
-SITE_URL = CFG['site_url']
+SITE_URL = CFG['site_url'].rstrip('/')
 SITE_NAME = CFG['site_name']
 OUT = CFG['output_dir']
-ADS = CFG['ads']
-CLOAK_BASE = ADS.get('cloak_direct_link') or ADS.get('adsterra_direct_link') or ''
 MIN_WORDS = int(CFG.get('min_word_count', 900))
+ADS = CFG.get('ads', {})
+MND = ADS.get('mondiad', {})
+ADST = ADS.get('adsterra', {})
+AADS = ADS.get('aads', {})
+GA = CFG.get('google_analytics', {})
+GSC_META = CFG.get('google_search_console', '')
+MND_META = CFG.get('mondiad_meta', '')
+EXIT_LINK = CFG.get('exit_direct_link') or ADST.get('direct_link', '')
+CLOAK_BASE = CFG.get('cloak_direct_link') or EXIT_LINK
 
 KEYS = {
     'gemini': (os.getenv('GEMINI_API_KEY') or '').strip(),
@@ -64,6 +76,12 @@ KEYS = {
 }
 G_CREDS = (os.getenv('GOOGLE_INDEXING_CREDENTIALS') or '').strip()
 print('APIs:', {k: bool(v) for k, v in KEYS.items()}, 'Indexing:', bool(G_CREDS))
+print('Ads configured:', {
+    'mondiad': bool(MND.get('enabled') and (MND.get('interstitial') or MND.get('dynamic'))),
+    'adsterra': bool(ADST.get('direct_link') or ADST.get('native_banner')),
+    'aads_sticky': bool(AADS.get('sticky_header')),
+    'ga': bool(GA.get('header')),
+})
 
 FEEDS = [
     {'url': 'https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=en-US&gl=US&ceid=US:en', 'source': 'Google News US', 'category': 'Technology'},
@@ -212,7 +230,7 @@ def extract_image_from_soup(soup, base_url):
         if not container:
             continue
         for img in container.find_all('img'):
-            if img.get('width') and img.get('width').isdigit() and int(img['width']) < 200:
+            if img.get('width') and str(img.get('width')).isdigit() and int(img['width']) < 200:
                 continue
             ss = img.get('srcset') or img.get('data-srcset') or ''
             if ss:
@@ -332,18 +350,18 @@ def force_expand_local(title, seed, category, source):
     ]
     parts = [title, '', seed_text]
     for h, body in sections:
-        parts.append('')
-        parts.append(h)
-        parts.append(body)
+        parts.extend(['', h, body])
     out = '\n'.join(parts)
-    extra_idx = 1
+    idx = 1
     while wcount(out) < MIN_WORDS + 30:
-        parts.append('')
-        parts.append('## Additional Context and Verification (' + str(extra_idx) + ')')
-        parts.append('Further review of ' + category + ' indicators connected to ' + title + ' underscores the need for careful verification and sustained follow-up. Source attribution from ' + source + ' provides an initial baseline, while ongoing developments continue to shape the broader narrative and its practical consequences.')
+        parts.extend([
+            '',
+            '## Additional Context and Verification (' + str(idx) + ')',
+            'Further review of ' + category + ' indicators connected to ' + title + ' underscores the need for careful verification and sustained follow-up. Source attribution from ' + source + ' provides an initial baseline, while ongoing developments continue to shape the broader narrative and its practical consequences.'
+        ])
         out = '\n'.join(parts)
-        extra_idx += 1
-        if extra_idx > 30:
+        idx += 1
+        if idx > 30:
             break
     return out
 
@@ -419,7 +437,7 @@ def process_feed(fc):
             'created_iso': datetime.now(timezone.utc).isoformat(),
         })
 
-CSS = ':root{--bg:#0f172a;--card:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--border:#334155}body.light{--bg:#f8fafc;--card:#ffffff;--text:#0f172a;--muted:#475569;--accent:#0284c7;--border:#cbd5e1}*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.65}a{color:var(--accent);text-decoration:none}header{background:var(--card);border-bottom:1px solid var(--border);padding:.85rem 1.25rem;position:sticky;top:0;z-index:20}.container{max-width:1100px;margin:0 auto;padding:1.25rem}.brand{font-size:1.3rem;font-weight:700;color:var(--text)}.nav{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-top:.5rem}.nav a{background:var(--bg);border:1px solid var(--border);padding:.2rem .6rem;border-radius:999px;font-size:.8rem}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:1.25rem}.card{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}.card img{width:100%;aspect-ratio:1200/630;object-fit:cover;background:#0b1220}.card-body{padding:1rem;display:flex;flex-direction:column;gap:.45rem;flex:1}.badge{font-size:.72rem;font-weight:700;color:var(--accent);text-transform:uppercase}.meta{font-size:.8rem;color:var(--muted)}article.main{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.5rem}article.main img.hero{width:100%;aspect-ratio:1200/630;object-fit:cover;border-radius:8px;margin:1rem 0;background:#0b1220}h1{font-size:1.9rem;line-height:1.25}article.main h2{margin-top:1.6rem;border-left:4px solid var(--accent);padding-left:.6rem}.cta{display:inline-block;margin-top:1rem;padding:.65rem 1.1rem;background:var(--accent);color:#020617;font-weight:700;border-radius:8px}footer{text-align:center;color:var(--muted);padding:1.75rem;border-top:1px solid var(--border);margin-top:2rem;font-size:.85rem}.ad-slot{min-height:250px;margin:1.5rem 0;text-align:center}'
+CSS = ':root{--bg:#0f172a;--card:#1e293b;--text:#f1f5f9;--muted:#94a3b8;--accent:#38bdf8;--border:#334155}body.light{--bg:#f8fafc;--card:#ffffff;--text:#0f172a;--muted:#475569;--accent:#0284c7;--border:#cbd5e1}*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.65}a{color:var(--accent);text-decoration:none}header{background:var(--card);border-bottom:1px solid var(--border);padding:.85rem 1.25rem;position:sticky;top:0;z-index:20}.container{max-width:1100px;margin:0 auto;padding:1.25rem}.brand{font-size:1.3rem;font-weight:700;color:var(--text)}.nav{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;margin-top:.5rem}.nav a{background:var(--bg);border:1px solid var(--border);padding:.2rem .6rem;border-radius:999px;font-size:.8rem}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:1.25rem}.card{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}.card img{width:100%;aspect-ratio:1200/630;object-fit:cover;background:#0b1220}.card-body{padding:1rem;display:flex;flex-direction:column;gap:.45rem;flex:1}.badge{font-size:.72rem;font-weight:700;color:var(--accent);text-transform:uppercase}.meta{font-size:.8rem;color:var(--muted)}article.main{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.5rem}article.main img.hero{width:100%;aspect-ratio:1200/630;object-fit:cover;border-radius:8px;margin:1rem 0;background:#0b1220}h1{font-size:1.9rem;line-height:1.25}article.main h2{margin-top:1.6rem;border-left:4px solid var(--accent);padding-left:.6rem}.cta{display:inline-block;margin-top:1rem;padding:.65rem 1.1rem;background:var(--accent);color:#020617;font-weight:700;border-radius:8px}footer{text-align:center;color:var(--muted);padding:1.75rem;border-top:1px solid var(--border);margin-top:2rem;font-size:.85rem}.ad-slot{min-height:250px;margin:1.5rem 0;text-align:center;overflow:hidden}.ad-desktop{display:block}.ad-mobile{display:none}@media(max-width:768px){.ad-desktop{display:none}.ad-mobile{display:block}}'
 
 def write_file(path, content):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -456,49 +474,54 @@ def md_to_html(text):
         out.append('</ul>')
     return '\n'.join(out)
 
-def inject_dynamic_ad(body_html):
-    ad_html = ADS.get('mondiad_dynamic_html') or ''
-    if not ad_html:
-        return body_html
+def build_ad_slot_blocks():
+    mnd_dyn = MND.get('dynamic', '') if MND.get('enabled') else ''
+    adst_native = ADST.get('native_banner', '')
+    b728 = ADST.get('banner_728x90', '')
+    b468 = ADST.get('banner_468x60', '')
+    b320 = ADST.get('banner_320x50', '')
+    dyn_block = ('<div class="ad-slot"><span class="meta">ADVERTISEMENT</span>' + mnd_dyn + '</div>') if mnd_dyn else ''
+    native_block = ('<div class="ad-slot"><span class="meta">ADVERTISEMENT</span>' + adst_native + '</div>') if adst_native else ''
+    desktop_banner = ('<div class="ad-slot ad-desktop">' + b728 + '</div>') if b728 else ''
+    mid_banner = ('<div class="ad-slot">' + b468 + '</div>') if b468 else ''
+    mobile_banner = ('<div class="ad-slot ad-mobile">' + b320 + '</div>') if b320 else ''
+    return dyn_block, native_block, desktop_banner, mid_banner, mobile_banner
+
+def inject_ads_in_body(body_html):
+    dyn_block, native_block, desktop_banner, mid_banner, mobile_banner = build_ad_slot_blocks()
     parts = body_html.split('</p>')
-    if len(parts) >= 4:
-        return '</p>'.join(parts[:3]) + '</p>' + ad_html + '</p>'.join(parts[3:])
-    return body_html + ad_html
+    if len(parts) >= 6:
+        out = '</p>'.join(parts[:3]) + '</p>' + dyn_block + '</p>'.join(parts[3:5]) + '</p>' + native_block + '</p>'.join(parts[5:])
+    elif len(parts) >= 3:
+        out = '</p>'.join(parts[:3]) + '</p>' + dyn_block + native_block
+    else:
+        out = body_html + dyn_block + native_block
+    return out + desktop_banner + mid_banner + mobile_banner
 
 def common_scripts():
-    litert = ADS.get('litert_script_url', '')
-    inter_script = ADS.get('mondiad_interstitial_script', '')
-    adsterra = ADS.get('adsterra_direct_link', '')
-    exit_js = ''
-    if ADS.get('exit_intent_enabled') and adsterra:
-        exit_js = (
-            '<script>(function(){var fired=false;function go(){if(fired)return;if(sessionStorage.getItem("exit_ad"))return;'
-            'fired=true;sessionStorage.setItem("exit_ad","1");window.open(' + json.dumps(adsterra) + ',"_blank","noopener");}'
-            'document.addEventListener("mouseleave",function(e){if(e.clientY<=0)go();});'
-            'window.addEventListener("scroll",function(){if((window.innerHeight+window.scrollY)>=document.body.offsetHeight-50)go();},{passive:true});'
-            '})();</script>'
-        )
-    litert_js = ''
-    if litert:
-        litert_js = (
-            '<script>window.addEventListener("load",function(){if("requestIdleCallback" in window){requestIdleCallback(function(){'
-            'var s=document.createElement("script");s.src=' + json.dumps(litert) + ';s.async=true;s.onerror=function(){};document.head.appendChild(s);'
-            '});}else{setTimeout(function(){var s=document.createElement("script");s.src=' + json.dumps(litert) + ';s.async=true;s.onerror=function(){};document.head.appendChild(s);},1200);}});</script>'
-        )
-    inter_js = ''
-    if ADS.get('mondiad_interstitial_enabled') and inter_script:
-        inter_js = (
-            '<script>window.addEventListener("load",function(){setTimeout(function(){if(sessionStorage.getItem("mondiad_interstitial"))return;'
-            'sessionStorage.setItem("mondiad_interstitial","1");var s=document.createElement("script");s.src=' + json.dumps(inter_script) + ';s.async=true;s.onerror=function(){};document.head.appendChild(s);'
-            '},2500);});</script>'
-        )
-    return litert_js + inter_js + exit_js
+    inter = MND.get('interstitial', '') if MND.get('enabled') else ''
+    social = ADST.get('social_bar', '')
+    litert_url = 'https://cdn.jsdelivr.net/npm/@litertjs/core/dist/litert.min.js'
+    js = []
+    if litert_url:
+        js.append('window.addEventListener("load",function(){if("requestIdleCallback" in window){requestIdleCallback(function(){var s=document.createElement("script");s.src=' + json.dumps(litert_url) + ';s.async=true;s.onerror=function(){};document.head.appendChild(s);});}else{setTimeout(function(){var s=document.createElement("script");s.src=' + json.dumps(litert_url) + ';s.async=true;s.onerror=function(){};document.head.appendChild(s);},1500);}});')
+    if inter:
+        js.append('window.addEventListener("load",function(){setTimeout(function(){if(sessionStorage.getItem("mnd_interstitial"))return;sessionStorage.setItem("mnd_interstitial","1");var d=document.createElement("div");d.innerHTML=' + json.dumps(inter) + ';document.body.appendChild(d);var scripts=d.getElementsByTagName("script");for(var i=0;i<scripts.length;i++){var old=scripts[i];var n=document.createElement("script");for(var j=0;j<old.attributes.length;j++){n.setAttribute(old.attributes[j].name,old.attributes[j].value);}n.async=true;old.parentNode.replaceChild(n,old);}},2500);});')
+    if social:
+        js.append('window.addEventListener("load",function(){setTimeout(function(){var d=document.createElement("div");d.innerHTML=' + json.dumps(social) + ';document.body.appendChild(d);},2000);});')
+    if EXIT_LINK:
+        js.append('(function(){var fired=false;function go(){if(fired)return;if(sessionStorage.getItem("exit_ad"))return;fired=true;sessionStorage.setItem("exit_ad","1");window.open(' + json.dumps(EXIT_LINK) + ',"_blank","noopener");}document.addEventListener("mouseleave",function(e){if(e.clientY<=0)go();});window.addEventListener("scroll",function(){if((window.innerHeight+window.scrollY)>=document.body.offsetHeight-50)go();},{passive:true});})();')
+    return '<script>' + ''.join(js) + '</script>'
 
 def theme_head():
-    return '<script>(function(){try{var t=localStorage.getItem("theme");if(t==="light")document.documentElement.className="light";}catch(e){}})();</script>'
+    return '<script>(function(){try{var t=localStorage.getItem("theme");if(t==="light"){document.documentElement.className="light";document.addEventListener("DOMContentLoaded",function(){document.body.classList.add("light");});}}catch(e){}})();</script>'
 
 def theme_toggle():
     return '<button onclick="document.body.classList.toggle(\'light\');document.documentElement.classList.toggle(\'light\');localStorage.setItem(\'theme\',document.body.classList.contains(\'light\')?\'light\':\'dark\');" style="margin-left:auto;background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:.25rem .6rem;cursor:pointer;">Theme</button>'
+
+def head_extras():
+    ga_head = GA.get('header', '') if isinstance(GA, dict) else ''
+    return (GSC_META + '\n' + MND_META + '\n' + ga_head).strip()
 
 def build_articles_site(arts):
     cats = sorted({a['category'] for a in arts})
@@ -509,16 +532,16 @@ def build_articles_site(arts):
             im = ('<img src="' + html.escape(a['image']) + '" alt="' + html.escape(a['title']) + '" width="600" height="315" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src=\'' + html.escape(a['fallback_image']) + '\';">') if a['image'] else ''
             cards.append('<div class="card">' + im + '<div class="card-body"><span class="badge">' + html.escape(cat) + ' · ' + html.escape(a['source']) + '</span><h3><a href="/articles/' + a['id'] + '.html">' + html.escape(a['title']) + '</a></h3><p class="meta">' + html.escape(a['summary']) + '</p><span class="meta">' + html.escape(a['published']) + ' · ' + str(a['word_count']) + ' words</span></div></div>')
         secs.append('<section><h2>' + html.escape(cat) + '</h2><div class="grid">' + ''.join(cards) + '</div></section>')
-    head = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">' + theme_head() + '<title>' + html.escape(SITE_NAME) + '</title><meta name="description" content="' + html.escape(CFG['site_description']) + '"><link rel="sitemap" type="application/xml" title="Sitemap" href="' + SITE_URL + '/sitemap.xml"><link rel="alternate" type="application/rss+xml" title="RSS" href="' + SITE_URL + '/rss.xml"><style>' + CSS + '</style></head>'
-    body = '<body><header><div class="container"><div style="display:flex;align-items:center;gap:1rem;"><a class="brand" href="/">' + html.escape(SITE_NAME) + '</a>' + theme_toggle() + '</div><nav class="nav"><a href="/">All</a><a href="/about.html">About</a><a href="/editorial-policy.html">Editorial Policy</a><a href="/privacy.html">Privacy</a><a href="/contact.html">Contact</a></nav></div></header><main class="container"><p class="meta">Updated ' + datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC') + ' · ' + str(len(arts)) + ' verified articles</p>' + (''.join(secs) or '<p>No articles.</p>') + '</main><footer>&copy; ' + str(datetime.now().year) + ' ' + html.escape(SITE_NAME) + ' · <a href="/about.html">About</a> · <a href="/privacy.html">Privacy</a> · <a href="/editorial-policy.html">Editorial Policy</a></footer>' + common_scripts() + '</body></html>'
+    head = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">' + theme_head() + '<title>' + html.escape(SITE_NAME) + '</title><meta name="description" content="' + html.escape(CFG['site_description']) + '"><link rel="sitemap" type="application/xml" title="Sitemap" href="' + SITE_URL + '/sitemap.xml"><link rel="alternate" type="application/rss+xml" title="RSS" href="' + SITE_URL + '/rss.xml">' + head_extras() + '<style>' + CSS + '</style></head>'
+    body = '<body>' + AADS.get('sticky_header', '') + '<header><div class="container"><div style="display:flex;align-items:center;gap:1rem;"><a class="brand" href="/">' + html.escape(SITE_NAME) + '</a>' + theme_toggle() + '</div><nav class="nav"><a href="/">All</a><a href="/about.html">About</a><a href="/editorial-policy.html">Editorial Policy</a><a href="/privacy.html">Privacy</a><a href="/contact.html">Contact</a></nav></div></header><main class="container"><p class="meta">Updated ' + datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC') + ' · ' + str(len(arts)) + ' verified articles</p>' + (''.join(secs) or '<p>No articles.</p>') + '</main><footer>&copy; ' + str(datetime.now().year) + ' ' + html.escape(SITE_NAME) + ' · <a href="/about.html">About</a> · <a href="/privacy.html">Privacy</a> · <a href="/editorial-policy.html">Editorial Policy</a></footer>' + common_scripts() + '</body></html>'
     write_file(os.path.join(OUT, 'index.html'), head + body)
     for a in arts:
         hero = ('<img class="hero" src="' + html.escape(a['image']) + '" alt="' + html.escape(a['title']) + '" width="1200" height="630" fetchpriority="high" decoding="async" referrerpolicy="no-referrer" onerror="this.onerror=null;this.src=\'' + html.escape(a['fallback_image']) + '\';">') if a['image'] else ''
-        body_html = inject_dynamic_ad(md_to_html(a['content']))
+        body_html = inject_ads_in_body(md_to_html(a['content']))
         ld = json.dumps({'@context': 'https://schema.org', '@type': 'NewsArticle', 'headline': a['title'], 'datePublished': a['created_iso'], 'articleSection': a['category'], 'author': {'@type': 'Organization', 'name': SITE_NAME}, 'publisher': {'@type': 'Organization', 'name': SITE_NAME}, 'mainEntityOfPage': {'@type': 'WebPage', '@id': a['local_url']}, 'image': [a['image']] if a['image'] else []})
         bread = json.dumps({'@context': 'https://schema.org', '@type': 'BreadcrumbList', 'itemListElement': [{'@type': 'ListItem', 'position': 1, 'name': 'Home', 'item': SITE_URL + '/'}, {'@type': 'ListItem', 'position': 2, 'name': a['category'], 'item': SITE_URL + '/#' + a['category'].lower()}, {'@type': 'ListItem', 'position': 3, 'name': a['title'], 'item': a['local_url']}]})
-        page = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">' + theme_head() + '<title>' + html.escape(a['title']) + ' - ' + html.escape(SITE_NAME) + '</title><meta name="description" content="' + html.escape(a['summary']) + '"><link rel="canonical" href="' + html.escape(a['local_url']) + '"><link rel="sitemap" type="application/xml" title="Sitemap" href="' + SITE_URL + '/sitemap.xml"><meta property="og:title" content="' + html.escape(a['title']) + '"><meta property="og:description" content="' + html.escape(a['summary']) + '"><meta property="og:type" content="article">' + ('<meta property="og:image" content="' + html.escape(a['image']) + '">' if a['image'] else '') + '<script type="application/ld+json">' + ld + '</script><script type="application/ld+json">' + bread + '</script><style>' + CSS + '</style></head>'
-        art = '<body><header><div class="container"><div style="display:flex;align-items:center;gap:1rem;"><a class="brand" href="/">' + html.escape(SITE_NAME) + '</a>' + theme_toggle() + '</div></div></header><main class="container"><article class="main"><span class="badge">' + html.escape(a['category']) + ' · ' + html.escape(a['source']) + '</span><h1>' + html.escape(a['title']) + '</h1><p class="meta">Published: ' + html.escape(a['published']) + ' · ' + str(a['word_count']) + ' words · Verified Editorial Desk</p>' + hero + body_html + '<p><a class="cta" href="' + html.escape(a['outbound_link']) + '" target="_blank" rel="nofollow sponsored noopener">Read original coverage at ' + html.escape(a['source']) + '</a></p><section style="margin-top:2rem;padding-top:1rem;border-top:1px solid var(--border);"><h3>About the Author / Editorial Desk</h3><p class="meta">Written and verified by the ' + html.escape(SITE_NAME) + ' Editorial Desk. We synthesize verified public reporting and follow strict attribution policies. Read our <a href="/editorial-policy.html">Editorial Policy</a>.</p></section><p><a href="/">&larr; Back to all news</a></p></article></main><footer>&copy; ' + str(datetime.now().year) + ' ' + html.escape(SITE_NAME) + ' · <a href="/about.html">About</a> · <a href="/privacy.html">Privacy</a></footer>' + common_scripts() + '</body></html>'
+        page = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">' + theme_head() + '<title>' + html.escape(a['title']) + ' - ' + html.escape(SITE_NAME) + '</title><meta name="description" content="' + html.escape(a['summary']) + '"><link rel="canonical" href="' + html.escape(a['local_url']) + '"><link rel="sitemap" type="application/xml" title="Sitemap" href="' + SITE_URL + '/sitemap.xml"><meta property="og:title" content="' + html.escape(a['title']) + '"><meta property="og:description" content="' + html.escape(a['summary']) + '"><meta property="og:type" content="article">' + ('<meta property="og:image" content="' + html.escape(a['image']) + '">' if a['image'] else '') + '<script type="application/ld+json">' + ld + '</script><script type="application/ld+json">' + bread + '</script>' + head_extras() + '<style>' + CSS + '</style></head>'
+        art = '<body>' + AADS.get('sticky_header', '') + '<header><div class="container"><div style="display:flex;align-items:center;gap:1rem;"><a class="brand" href="/">' + html.escape(SITE_NAME) + '</a>' + theme_toggle() + '</div></div></header><main class="container"><article class="main"><span class="badge">' + html.escape(a['category']) + ' · ' + html.escape(a['source']) + '</span><h1>' + html.escape(a['title']) + '</h1><p class="meta">Published: ' + html.escape(a['published']) + ' · ' + str(a['word_count']) + ' words · Verified Editorial Desk</p>' + hero + body_html + '<p><a class="cta" href="' + html.escape(a['outbound_link']) + '" target="_blank" rel="nofollow sponsored noopener">Read original coverage at ' + html.escape(a['source']) + '</a></p><section style="margin-top:2rem;padding-top:1rem;border-top:1px solid var(--border);"><h3>About the Author / Editorial Desk</h3><p class="meta">Written and verified by the ' + html.escape(SITE_NAME) + ' Editorial Desk. We synthesize verified public reporting and follow strict attribution policies. Read our <a href="/editorial-policy.html">Editorial Policy</a>.</p></section><p><a href="/">&larr; Back to all news</a></p></article></main><footer>&copy; ' + str(datetime.now().year) + ' ' + html.escape(SITE_NAME) + ' · <a href="/about.html">About</a> · <a href="/privacy.html">Privacy</a></footer>' + common_scripts() + '</body></html>'
         write_file(os.path.join(OUT, 'articles', a['id'] + '.html'), page)
     sm = ['<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">', '<url><loc>' + SITE_URL + '/</loc><changefreq>hourly</changefreq><priority>1.0</priority></url>']
     for a in arts:
@@ -535,11 +558,11 @@ def build_articles_site(arts):
     write_file(os.path.join(OUT, 'robots.txt'), 'User-agent: *\nAllow: /\nSitemap: ' + SITE_URL + '/sitemap.xml\nSitemap: ' + SITE_URL + '/news-sitemap.xml\n')
     for page_name, title_txt, body_txt in [
         ('about.html', 'About Us', 'Global News Aggregator is an independent editorial aggregation platform covering technology, sports, business, finance, politics, science, and education. We attribute original publishers and provide contextual analysis.'),
-        ('privacy.html', 'Privacy Policy', 'We respect user privacy. We use standard analytics and third-party advertising partners (Mondiad, Adsterra) which may set cookies in accordance with their policies. We do not sell personal data. Contact us for data inquiries.'),
+        ('privacy.html', 'Privacy Policy', 'We respect user privacy. We use standard analytics and third-party advertising partners (Mondiad, Adsterra, A-ADS) which may set cookies in accordance with their policies. We do not sell personal data. Contact us for data inquiries.'),
         ('editorial-policy.html', 'Editorial Policy', 'All articles are verified to meet minimum 900-word depth standards, use neutral journalistic language, distinguish source facts from analysis, and link to original reporting with nofollow/sponsored attribution where appropriate.'),
         ('contact.html', 'Contact', 'For editorial corrections, attribution questions, or advertising inquiries, contact the editorial desk through our repository or domain administrator.'),
     ]:
-        pg = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' + theme_head() + '<title>' + title_txt + ' - ' + html.escape(SITE_NAME) + '</title><link rel="canonical" href="' + SITE_URL + '/' + page_name + '"><link rel="sitemap" type="application/xml" href="' + SITE_URL + '/sitemap.xml"><style>' + CSS + '</style></head><body><header><div class="container"><a class="brand" href="/">' + html.escape(SITE_NAME) + '</a></div></header><main class="container"><article class="main"><h1>' + title_txt + '</h1><p>' + body_txt + '</p><p><a href="/">&larr; Back</a></p></article></main></body></html>'
+        pg = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' + theme_head() + '<title>' + title_txt + ' - ' + html.escape(SITE_NAME) + '</title><link rel="canonical" href="' + SITE_URL + '/' + page_name + '"><link rel="sitemap" type="application/xml" href="' + SITE_URL + '/sitemap.xml">' + head_extras() + '<style>' + CSS + '</style></head><body>' + AADS.get('sticky_header', '') + '<header><div class="container"><a class="brand" href="/">' + html.escape(SITE_NAME) + '</a></div></header><main class="container"><article class="main"><h1>' + title_txt + '</h1><p>' + body_txt + '</p><p><a href="/">&larr; Back</a></p></article></main></body></html>'
         write_file(os.path.join(OUT, page_name), pg)
     write_file(os.path.join(OUT, 'articles.json'), json.dumps(arts, indent=2, ensure_ascii=False))
     print('Site generated:', len(arts), 'articles; all >=', MIN_WORDS, 'words:', all(a['word_count'] >= MIN_WORDS for a in arts))
